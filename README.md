@@ -1,0 +1,402 @@
+# dev-env
+
+A lightweight Docker development environment manager for Linux.
+
+`dev-env` manages isolated Docker Compose environments for multiple projects, with a shared Nginx reverse proxy and a simple CLI.
+
+Each project controls its own Docker environment. There are no predefined databases, runtimes, or required services.
+
+## Features
+
+- Independent Docker Compose environment per project.
+- Different runtime versions for different projects.
+- Support for arbitrary Docker services.
+- Source code stays on the host.
+- Dependencies such as `node_modules` stay on the host.
+- Interactive terminal access inside a project's workspace container.
+- Optional shared Nginx reverse proxy.
+- Several HTTP hostnames per project, such as `project-a.dev` and `admin.project-a.dev`.
+- TCP services on their own hostname, such as `postgres.project-a.dev`.
+- Project-specific `.dev` hostnames.
+- No need to install project runtimes directly on the host.
+
+## Architecture
+
+```text
+Pop!_OS Host
+│
+├── ~/.dev-env/
+│   ├── bin/
+│   │   └── dev-env
+│   ├── projects/
+│   │   └── project-a.json
+│   └── proxy/
+│       ├── compose.yml
+│       ├── nginx.conf
+│       └── conf.d/
+│
+└── ~/projects/
+    ├── project-a/
+    │   ├── .dev-env.json
+    │   ├── compose.yml
+    │   ├── package.json
+    │   ├── node_modules/
+    │   └── src/
+    │
+    └── project-b/
+        ├── .dev-env.json
+        ├── compose.yml
+        └── ...
+```
+
+### Components
+
+**1. dev-env CLI**
+
+Manages project registration, Docker Compose commands, workspace access, and proxy configuration.
+
+**2. Project environments**
+
+Every project owns its complete `compose.yml`. You decide which services, images, versions, volumes, and networks it needs.
+
+**3. Shared Nginx**
+
+A single Nginx container routes local hostnames to the appropriate project's web-facing service.
+
+## Installation
+
+### Prerequisites
+
+- Linux (Pop!_OS / Ubuntu)
+- Docker Engine
+- Docker Compose plugin
+- `jq`
+
+Install `jq`:
+
+```bash
+sudo apt update
+sudo apt install -y jq
+```
+
+Verify Docker:
+
+```bash
+docker --version
+docker compose version
+```
+
+### Install dev-env
+
+Create the global directories:
+
+```bash
+mkdir -p ~/.dev-env/bin
+mkdir -p ~/.dev-env/projects
+mkdir -p ~/.dev-env/proxy/conf.d
+cp bin/dev-env ~/.dev-env/bin/dev-env
+cp proxy/compose.yml proxy/nginx.conf ~/.dev-env/proxy/
+cp proxy/conf.d/00-placeholder.conf ~/.dev-env/proxy/conf.d/
+chmod +x ~/.dev-env/bin/dev-env
+```
+
+Add it to your PATH in `~/.bashrc`:
+
+```bash
+export PATH="$HOME/.dev-env/bin:$PATH"
+```
+
+Reload:
+
+```bash
+source ~/.bashrc
+```
+
+## Creating a project
+
+Each project requires two files:
+
+```text
+project-a/
+├── .dev-env.json
+└── compose.yml
+```
+
+### 1. Project metadata
+
+Create `.dev-env.json`:
+
+```json
+{
+  "name": "project-a",
+  "domain": "project-a.dev",
+  "compose": {
+    "file": "compose.yml",
+    "workspace": "workspace",
+    "image": "node:24-bookworm"
+  },
+  "expose": [
+    {
+      "service": "web",
+      "port": 3000,
+      "protocol": "http",
+      "hosts": ["project-a.dev"]
+    },
+    {
+      "service": "server",
+      "port": 4000,
+      "protocol": "http",
+      "hosts": ["server.project-a.dev"]
+    },
+    {
+      "service": "admin",
+      "port": 3001,
+      "protocol": "http",
+      "hosts": ["admin.project-a.dev"]
+    },
+    {
+      "service": "postgres",
+      "port": 5432,
+      "protocol": "tcp"
+    }
+  ]
+}
+```
+
+`domain` defaults to `<name>.dev`. Each `expose` entry publishes one service.
+
+- `protocol` is `http` or `tcp`. It defaults to `http`.
+- `hosts` defaults to `<service>.<domain>`, so the Postgres entry above is `postgres.project-a.dev`.
+- `"primary": true` uses the bare domain, such as `project-a.dev`, when `hosts` is omitted.
+- One project can expose as many HTTP servers as it needs. Each hostname is a separate Nginx server.
+- TCP services keep their normal port. Postgres stays on 5432.
+
+`compose.workspace` is the service name `dev-env enter` opens. `compose.image` is the image for that container. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
+
+### 2. Project Compose configuration
+
+Example:
+
+```yaml
+services:
+  web:
+    image: node:24-bookworm
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    command: sleep infinity
+
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: project
+      POSTGRES_PASSWORD: development
+      POSTGRES_DB: project_a
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
+```
+
+Do not publish host ports yourself, do not attach the shared proxy network yourself, and do not define the workspace service yourself. On `register` and `start`, the CLI writes a Compose override that:
+
+- creates the workspace service from `compose.image`, with the project directory mounted at `/workspace` and `sleep infinity` as its command
+- joins each HTTP service to the `dev-proxy` network
+- publishes each TCP service on its own loopback address, for example `127.0.0.2:5432:5432`
+
+You do not have to use these services. You can define any services you need.
+
+## Workspace and application services
+
+The workspace is the interactive development environment. `dev-env` creates that container in the override. For `compose.image` set to `node:24-bookworm`, the generated service is:
+
+```yaml
+workspace:
+  image: node:24-bookworm
+  working_dir: /workspace
+  volumes:
+    - .:/workspace
+  command: sleep infinity
+```
+
+`sleep infinity` keeps the container running so you can enter it whenever needed. Change the image in `.dev-env.json`. The next `register` or `start` rewrites the override from that value.
+
+You can use this same container to run your application:
+
+```bash
+dev-env enter project-a
+pnpm install
+pnpm dev -- --host 0.0.0.0
+```
+
+A separate `app` service is optional.
+
+Use one when you want your application server to run independently of your interactive workspace.
+
+A project with no `expose` entries is not published on a hostname. TCP-only projects do not start the shared Nginx.
+
+## Host files and dependencies
+
+Source code and dependencies remain on the host.
+
+Example:
+
+```text
+project-a/
+├── src/
+├── node_modules/
+├── package.json
+└── compose.yml
+```
+
+The Compose bind mount:
+
+```yaml
+volumes:
+  - .:/workspace
+```
+
+makes the host project directory available inside the container.
+
+This means:
+
+- Edit files using your host IDE.
+- Install dependencies from the container terminal.
+- Dependencies are written to the host project directory.
+- Runtime tools are provided by Docker images.
+
+### Native dependency compatibility
+
+Native packages may depend on the Node.js version, Linux libraries, and architecture.
+
+Use compatible container and host environments when installing native dependencies.
+
+## Hostnames
+
+HTTP and TCP are published differently because TCP has no Host header. After DNS, a TCP connection is only an IP address and a port.
+
+| Hostname | Kind | Where it lands |
+|---|---|---|
+| `project-a.dev` | HTTP | shared Nginx on `127.0.0.1:80`, then the `web` container |
+| `server.project-a.dev` | HTTP | shared Nginx, then the `server` container |
+| `admin.project-a.dev` | HTTP | shared Nginx, then the `admin` container |
+| `postgres.project-a.dev` | TCP | `127.0.0.2:5432`, then Postgres in that project |
+
+Several projects can all use port 3000 or 5432. HTTP names share `127.0.0.1` and Nginx chooses the container. Each TCP service gets its own address in `127.0.0.0/8`, which Linux already treats as loopback, so the usual port still works:
+
+```bash
+psql -h postgres.project-a.dev -U project -d project_a
+```
+
+The CLI writes these names into `/etc/hosts` between `# BEGIN dev-env` and `# END dev-env`. That step uses `sudo`. HTTP stays on port 80.
+
+## Daily workflow
+
+### Register a project
+
+```bash
+cd ~/projects/project-a
+dev-env register
+```
+
+### Start the environment
+
+```bash
+dev-env start project-a
+```
+
+### Enter the workspace
+
+```bash
+dev-env enter project-a
+```
+
+Once inside the container:
+
+```bash
+node --version
+corepack enable
+pnpm install
+pnpm dev -- --host 0.0.0.0
+```
+
+You are now working directly inside the project's Docker environment.
+
+Exit the workspace:
+
+```bash
+exit
+```
+
+Your workspace container continues running.
+
+### Access the application
+
+HTTP services:
+
+```text
+http://project-a.dev
+http://server.project-a.dev
+http://admin.project-a.dev
+```
+
+TCP services use the hostname and their normal port. For the example above, Postgres is `postgres.project-a.dev:5432`.
+
+## CLI commands
+
+| Command | Description |
+|---|---|
+| `dev-env register` | Register the current project |
+| `dev-env register PATH` | Register a project by directory |
+| `dev-env list` | List registered projects |
+| `dev-env start PROJECT` | Start project services |
+| `dev-env stop PROJECT` | Stop project services |
+| `dev-env restart PROJECT` | Restart project services |
+| `dev-env enter PROJECT` | Open an interactive workspace shell |
+| `dev-env exec PROJECT COMMAND` | Execute a one-off command |
+| `dev-env logs PROJECT` | Follow project logs |
+| `dev-env status PROJECT` | Show service status |
+| `dev-env destroy PROJECT` | Remove project containers and networks |
+| `dev-env proxy-start` | Start shared Nginx |
+| `dev-env proxy-reload` | Reload Nginx configuration |
+| `dev-env help` | Display help |
+
+## Project isolation
+
+Each project has its own Compose project name and private Docker network.
+
+This provides:
+
+- Independent service lifecycles.
+- Different runtime versions.
+- Independent named volumes.
+- Independent service configurations.
+- No requirement for globally installed project runtimes.
+
+The shared proxy network is the intentional exception: only HTTP services join it. TCP services stay on the project network and are published on a loopback address.
+
+## Important notes
+
+- Docker must be running before using the CLI.
+- Host port 80 on `127.0.0.1` must be free for shared Nginx.
+- Copy `proxy/` to `~/.dev-env/proxy/` again after updating the proxy files.
+- Applications must listen on `0.0.0.0` inside their containers.
+- `register` and `start` ask for sudo when `/etc/hosts` changes.
+- Stopping a project does not remove its data or its hostnames.
+- Destroying a project removes its containers, networks, hostnames, and proxy configuration. Named volumes and source files are preserved.
+
+## Design principles
+
+1. Docker Compose is the source of truth for project services.
+2. Projects can use any Docker image or service.
+3. No predefined service requirements.
+4. Source code and dependencies stay on the host.
+5. Runtime environments stay inside Docker.
+6. The CLI generates the workspace container from `compose.image`. The project Compose file defines the other services.
+7. Shared Nginx is used only for HTTP services. TCP services are published on loopback addresses.
+8. The CLI manages publication and the workspace container. It does not define application or data services.
+
+---
+
+**dev-env: One command to enter any project's isolated development environment.**

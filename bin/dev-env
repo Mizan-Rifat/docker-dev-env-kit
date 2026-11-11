@@ -1,0 +1,780 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+shopt -s nullglob
+
+DEV_ENV_HOME="${DEV_ENV_HOME:-$HOME/.dev-env}"
+PROJECTS_DIR="$DEV_ENV_HOME/projects"
+PROXY_DIR="$DEV_ENV_HOME/proxy"
+PROXY_CONF_DIR="$PROXY_DIR/conf.d"
+PROXY_COMPOSE="$PROXY_DIR/compose.yml"
+TCP_ADDRS="$PROXY_DIR/tcp-addresses.json"
+HOSTS_FILE="$PROXY_DIR/hosts"
+HOSTS_BEGIN="# BEGIN dev-env"
+HOSTS_END="# END dev-env"
+
+mkdir -p "$PROJECTS_DIR" "$PROXY_CONF_DIR"
+
+ROUTE_JQ='
+def domain: .domain // ((.name) + ".dev");
+def entries:
+  if ((.expose // null) | type) == "array" then .expose
+  elif (.proxy.enabled == true) then [{
+    service: .proxy.service,
+    port: .proxy.port,
+    protocol: "http",
+    hosts: [(.proxy.hostname // empty)] | map(select(length > 0))
+  }]
+  else [] end;
+(domain) as $domain
+| entries[]
+| . as $e
+| ($e.protocol // "http") as $proto
+| (
+    if (($e.hosts // []) | length) > 0 then ($e.hosts | join(","))
+    elif ($e.primary == true) then $domain
+    else (($e.service // "") + "." + $domain)
+    end
+  ) as $hosts
+| [$proto, ($e.service // ""), (($e.port // "") | tostring), $hosts]
+| @tsv
+'
+
+info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
+warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
+error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; }
+
+die() {
+  error "$*"
+  exit 1
+}
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+project_config() {
+  local name="$1"
+  echo "$PROJECTS_DIR/$name.json"
+}
+
+project_path_file() {
+  local name="$1"
+  echo "$PROJECTS_DIR/$name.path"
+}
+
+project_override() {
+  local name="$1"
+  echo "$PROJECTS_DIR/$name.override.yml"
+}
+
+proxy_config_file() {
+  echo "$PROXY_CONF_DIR/$1.conf"
+}
+
+validate_name() {
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
+    die "Invalid project name: $1"
+}
+
+validate_hostname() {
+  [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]] ||
+    die "Invalid hostname: $1"
+}
+
+validate_image() {
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]*$ ]] ||
+    die "Invalid compose.image: $1"
+}
+
+read_workspace_image() {
+  local file="$1"
+  local image
+  image="$(jq -r '.compose.image // empty' "$file")"
+  [[ -n "$image" ]] || die "compose.image is required in $file"
+  validate_image "$image"
+  printf '%s\n' "$image"
+}
+
+service_alias() {
+  printf '%s-%s' "$1" "$2" | sed 's/[^A-Za-z0-9_-]/-/g'
+}
+
+each_route() {
+  local file="$1"
+  local raw proto svc port hosts host
+  raw="$(jq -r "$ROUTE_JQ" "$file")" || die "Invalid project metadata: $file"
+
+  [[ -n "$raw" ]] || return 0
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ -n "$proto" ]] || continue
+    [[ "$proto" == "http" || "$proto" == "tcp" ]] ||
+      die "Invalid protocol for $svc: $proto"
+    [[ "$svc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
+      die "Invalid service name: $svc"
+    [[ "$port" =~ ^[0-9]+$ ]] || die "Invalid port for $svc"
+    (( port >= 1 && port <= 65535 )) || die "Invalid port for $svc"
+    [[ -n "$hosts" ]] || die "Missing hostname for $svc"
+
+    local -a host_list=()
+    IFS=',' read -ra host_list <<< "$hosts"
+    for host in "${host_list[@]}"; do
+      validate_hostname "$host"
+    done
+
+    printf '%s\t%s\t%s\t%s\n' "$proto" "$svc" "$port" "$hosts"
+  done <<< "$raw"
+}
+
+load_project() {
+  local name="$1"
+  validate_name "$name"
+
+  CONFIG="$(project_config "$name")"
+  PATH_FILE="$(project_path_file "$name")"
+
+  [[ -f "$CONFIG" ]] || die "Project not registered: $name"
+  [[ -f "$PATH_FILE" ]] || die "Project path is missing: $name"
+
+  PROJECT_DIR="$(cat "$PATH_FILE")"
+  [[ -d "$PROJECT_DIR" ]] || die "Project directory does not exist: $PROJECT_DIR"
+
+  COMPOSE_FILE="$(jq -r '.compose.file // "compose.yml"' "$CONFIG")"
+  WORKSPACE="$(jq -r '.compose.workspace // empty' "$CONFIG")"
+  WORKSPACE_IMAGE="$(read_workspace_image "$CONFIG")"
+
+  [[ -n "$WORKSPACE" ]] || die "Missing compose.workspace in $CONFIG"
+
+  if [[ "$COMPOSE_FILE" != /* ]]; then
+    COMPOSE_FILE="$PROJECT_DIR/$COMPOSE_FILE"
+  fi
+
+  [[ -f "$COMPOSE_FILE" ]] || die "Compose file not found: $COMPOSE_FILE"
+
+  COMPOSE=(docker compose
+    --project-name "$name"
+    --project-directory "$PROJECT_DIR"
+    --file "$COMPOSE_FILE"
+  )
+
+  local override
+  override="$(project_override "$name")"
+  if [[ -f "$override" ]]; then
+    COMPOSE+=(--file "$override")
+  fi
+}
+
+assert_workspace_not_in_compose() {
+  local project_dir="$1"
+  local compose_file="$2"
+  local workspace="$3"
+  local rendered
+  rendered="$(docker compose --project-directory "$project_dir" --file "$compose_file" config --format json)" ||
+    die "Invalid Docker Compose configuration"
+  if jq -e --arg s "$workspace" '.services | has($s)' >/dev/null <<< "$rendered"; then
+    die "Remove the '$workspace' service from the project Compose file. dev-env creates it from compose.image."
+  fi
+}
+
+assert_unique_hostnames() {
+  local -A owner=()
+  local file name tmp proto svc port hosts host
+  local -a host_list=()
+
+  for file in "$PROJECTS_DIR"/*.json; do
+    name="$(jq -r '.name' "$file")"
+    tmp="$(mktemp)"
+    each_route "$file" > "$tmp"
+    while IFS=$'\t' read -r proto svc port hosts; do
+      IFS=',' read -ra host_list <<< "$hosts"
+      for host in "${host_list[@]}"; do
+        if [[ -n "${owner[$host]:-}" ]]; then
+          rm -f "$tmp"
+          if [[ "${owner[$host]}" == "$name" ]]; then
+            die "Hostname $host is listed more than once in $name"
+          fi
+          die "Hostname $host is already used by ${owner[$host]}"
+        fi
+        owner[$host]="$name"
+      done
+    done < "$tmp"
+    rm -f "$tmp"
+  done
+}
+
+allocate_tcp_ip() {
+  local key="$1"
+  local existing ip tmp
+
+  [[ -f "$TCP_ADDRS" ]] || echo '{}' > "$TCP_ADDRS"
+  existing="$(jq -r --arg k "$key" '.[$k] // empty' "$TCP_ADDRS")"
+  if [[ -n "$existing" ]]; then
+    printf '%s\n' "$existing"
+    return
+  fi
+
+  ip="$(jq -r '
+    def ipnum:
+      split(".")
+      | (.[0] | tonumber) * 16777216
+      + (.[1] | tonumber) * 65536
+      + (.[2] | tonumber) * 256
+      + (.[3] | tonumber);
+    def numip:
+      (. | floor) as $n
+      | [
+          ($n / 16777216 | floor),
+          (($n % 16777216) / 65536 | floor),
+          (($n % 65536) / 256 | floor),
+          ($n % 256 | floor)
+        ]
+      | map(tostring)
+      | join(".");
+    (([.[]] | map(select(type == "string") | ipnum) | max) // 2130706433) + 1 | numip
+  ' "$TCP_ADDRS")"
+
+  tmp="$(mktemp)"
+  jq --arg k "$key" --arg ip "$ip" '.[$k] = $ip' "$TCP_ADDRS" > "$tmp"
+  mv "$tmp" "$TCP_ADDRS"
+  printf '%s\n' "$ip"
+}
+
+sync_tcp_ips() {
+  local name="$1"
+  local keep='{}'
+  local tmp proto svc port hosts key
+
+  [[ -f "$TCP_ADDRS" ]] || echo '{}' > "$TCP_ADDRS"
+  tmp="$(mktemp)"
+  each_route "$(project_config "$name")" > "$tmp"
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ "$proto" == "tcp" ]] || continue
+    key="$name|$svc|$port"
+    keep="$(jq --arg k "$key" '.[$k] = true' <<< "$keep")"
+  done < "$tmp"
+
+  local filtered
+  filtered="$(mktemp)"
+  jq --arg prefix "$name|" --argjson keep "$keep" '
+    with_entries(select((.key | startswith($prefix) | not) or ($keep[.key] == true)))
+  ' "$TCP_ADDRS" > "$filtered"
+  mv "$filtered" "$TCP_ADDRS"
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ "$proto" == "tcp" ]] || continue
+    allocate_tcp_ip "$name|$svc|$port" >/dev/null
+  done < "$tmp"
+  rm -f "$tmp"
+}
+
+release_tcp_ips() {
+  local name="$1"
+  local tmp
+  [[ -f "$TCP_ADDRS" ]] || return 0
+  tmp="$(mktemp)"
+  jq --arg prefix "$name|" '
+    with_entries(select(.key | startswith($prefix) | not))
+  ' "$TCP_ADDRS" > "$tmp"
+  mv "$tmp" "$TCP_ADDRS"
+}
+
+write_override() {
+  local name="$1"
+  local dest scratch tmp proto svc port hosts
+  local saw_http=0
+  dest="$(project_override "$name")"
+  scratch="$(mktemp -d)"
+  tmp="$(mktemp)"
+  each_route "$(project_config "$name")" > "$tmp"
+
+  local workspace image wsnippet
+  workspace="$(jq -r '.compose.workspace // empty' "$(project_config "$name")")"
+  image="$(read_workspace_image "$(project_config "$name")")"
+  [[ -n "$workspace" ]] || die "Missing compose.workspace"
+  [[ "$workspace" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
+    die "Invalid workspace service name: $workspace"
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ "$svc" != "$workspace" ]] ||
+      die "expose service uses the workspace name: $workspace"
+    local snippet="$scratch/$svc"
+    if [[ ! -f "$snippet" ]]; then
+      printf '  %s:\n' "$svc" > "$snippet"
+    fi
+    if [[ "$proto" == "http" ]]; then
+      saw_http=1
+      if ! grep -q 'aliases:' "$snippet"; then
+        cat >> "$snippet" <<EOF
+    networks:
+      proxy:
+        aliases:
+          - $(service_alias "$name" "$svc")
+EOF
+      fi
+    else
+      local ip="$name|$svc|$port"
+      ip="$(jq -r --arg k "$ip" '.[$k]' "$TCP_ADDRS")"
+      [[ -n "$ip" && "$ip" != "null" ]] || die "No loopback address for $name $svc"
+      if ! grep -q 'ports:' "$snippet"; then
+        printf '    ports:\n' >> "$snippet"
+      fi
+      printf '      - "%s:%s:%s"\n' "$ip" "$port" "$port" >> "$snippet"
+    fi
+  done < "$tmp"
+  rm -f "$tmp"
+
+  wsnippet="$scratch/$workspace"
+  printf '  %s:\n' "$workspace" > "$wsnippet"
+  cat >> "$wsnippet" <<EOF
+    image: "$image"
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    command: sleep infinity
+EOF
+
+  {
+    echo "services:"
+    local piece
+    for piece in "$scratch"/*; do
+      [[ -f "$piece" ]] || continue
+      cat "$piece"
+    done
+    if [[ "$saw_http" -eq 1 ]]; then
+      cat <<'EOF'
+networks:
+  proxy:
+    external: true
+    name: dev-proxy
+EOF
+    fi
+  } > "$dest"
+  rm -rf "$scratch"
+}
+
+write_nginx() {
+  local name="$1"
+  local dest tmp routes proto svc port hosts alias names
+  dest="$(proxy_config_file "$name")"
+  routes="$(mktemp)"
+  tmp="$(mktemp)"
+  each_route "$(project_config "$name")" > "$routes"
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ "$proto" == "http" ]] || continue
+    alias="$(service_alias "$name" "$svc")"
+    names="${hosts//,/ }"
+    cat >> "$tmp" <<EOF
+server {
+    listen 80;
+    server_name $names;
+
+    location / {
+        set \$backend http://$alias:$port;
+        proxy_pass \$backend;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+    }
+}
+EOF
+  done < "$routes"
+
+  if [[ ! -s "$tmp" ]]; then
+    rm -f "$dest" "$tmp" "$routes"
+    return
+  fi
+
+  mv "$tmp" "$dest"
+  rm -f "$routes"
+}
+
+any_http_routes() {
+  local file routes proto svc port hosts
+  for file in "$PROJECTS_DIR"/*.json; do
+    routes="$(mktemp)"
+    each_route "$file" > "$routes"
+    while IFS=$'\t' read -r proto svc port hosts; do
+      if [[ "$proto" == "http" ]]; then
+        rm -f "$routes"
+        return 0
+      fi
+    done < "$routes"
+    rm -f "$routes"
+  done
+  return 1
+}
+
+rebuild_hosts_file() {
+  local -a http_hosts=()
+  local -A by_ip=()
+  local file name routes proto svc port hosts host ip key
+  local -a host_list=()
+
+  for file in "$PROJECTS_DIR"/*.json; do
+    name="$(jq -r '.name' "$file")"
+    routes="$(mktemp)"
+    each_route "$file" > "$routes"
+    while IFS=$'\t' read -r proto svc port hosts; do
+      IFS=',' read -ra host_list <<< "$hosts"
+      if [[ "$proto" == "http" ]]; then
+        http_hosts+=("${host_list[@]}")
+      else
+        key="$name|$svc|$port"
+        ip="$(jq -r --arg k "$key" '.[$k] // empty' "$TCP_ADDRS")"
+        [[ -n "$ip" ]] || die "Missing loopback address for $key"
+        for host in "${host_list[@]}"; do
+          by_ip["$ip"]+="$host"$'\n'
+        done
+      fi
+    done < "$routes"
+    rm -f "$routes"
+  done
+
+  {
+    echo "$HOSTS_BEGIN"
+    echo "# Managed by dev-env. Do not edit inside this block."
+    if [[ ${#http_hosts[@]} -gt 0 ]]; then
+      local sorted
+      sorted="$(printf '%s\n' "${http_hosts[@]}" | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+      echo "127.0.0.1 $sorted"
+    fi
+    if [[ ${#by_ip[@]} -gt 0 ]]; then
+      local addr names
+      for addr in $(printf '%s\n' "${!by_ip[@]}" | sort); do
+        names="$(printf '%s' "${by_ip[$addr]}" | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+        echo "$addr $names"
+      done
+    fi
+    echo "$HOSTS_END"
+  } > "$HOSTS_FILE"
+}
+
+install_hosts() {
+  [[ -f "$HOSTS_FILE" ]] || return 0
+  [[ -r /etc/hosts ]] || {
+    warn "Cannot read /etc/hosts. Add the names in $HOSTS_FILE yourself."
+    return 0
+  }
+
+  local new_hosts
+  new_hosts="$(mktemp)"
+  awk -v begin="$HOSTS_BEGIN" -v end="$HOSTS_END" '
+    $0 == begin { skip = 1; next }
+    $0 == end { skip = 0; next }
+    !skip { print }
+  ' /etc/hosts > "$new_hosts"
+  cat "$HOSTS_FILE" >> "$new_hosts"
+
+  if cmp -s "$new_hosts" /etc/hosts; then
+    rm -f "$new_hosts"
+    return 0
+  fi
+
+  if sudo tee /etc/hosts >/dev/null < "$new_hosts"; then
+    ok "Updated /etc/hosts"
+  else
+    warn "Could not update /etc/hosts. Add the block in $HOSTS_FILE"
+  fi
+  rm -f "$new_hosts"
+}
+
+proxy_is_running() {
+  docker compose -f "$PROXY_COMPOSE" ps --status running --services 2>/dev/null |
+    grep -qx nginx
+}
+
+proxy_reload() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if docker compose -f "$PROXY_COMPOSE" exec -T nginx nginx -t >/dev/null 2>&1; then
+      docker compose -f "$PROXY_COMPOSE" exec -T nginx nginx -s reload
+      return 0
+    fi
+    sleep 0.3
+  done
+  docker compose -f "$PROXY_COMPOSE" exec -T nginx nginx -t || true
+  die "Nginx configuration test failed"
+}
+
+ensure_proxy() {
+  [[ -f "$PROXY_COMPOSE" ]] ||
+    die "Missing $PROXY_COMPOSE. Copy proxy/compose.yml, nginx.conf, and conf.d/ to ~/.dev-env/proxy/"
+
+  docker network inspect dev-proxy >/dev/null 2>&1 ||
+    docker network create dev-proxy >/dev/null
+  docker compose -f "$PROXY_COMPOSE" up -d
+}
+
+materialize_project() {
+  local name="$1"
+  sync_tcp_ips "$name"
+  write_override "$name"
+  write_nginx "$name"
+}
+
+apply_publication() {
+  rebuild_hosts_file
+  install_hosts
+  if any_http_routes; then
+    ensure_proxy
+    proxy_reload
+  fi
+}
+
+print_endpoints() {
+  local name="$1"
+  local routes proto svc port hosts host ip
+  local -a host_list=()
+  routes="$(mktemp)"
+  each_route "$(project_config "$name")" > "$routes"
+  [[ -s "$routes" ]] || {
+    rm -f "$routes"
+    return 0
+  }
+
+  echo "Endpoints:"
+  while IFS=$'\t' read -r proto svc port hosts; do
+    IFS=',' read -ra host_list <<< "$hosts"
+    for host in "${host_list[@]}"; do
+      if [[ "$proto" == "http" ]]; then
+        printf '  http://%s\n' "$host"
+      else
+        ip="$(jq -r --arg k "$name|$svc|$port" '.[$k] // empty' "$TCP_ADDRS")"
+        printf '  %s:%s\n' "$host" "$port"
+        [[ -n "$ip" ]] && printf '    via %s\n' "$ip"
+      fi
+    done
+  done < "$routes"
+  rm -f "$routes"
+}
+
+register_project() {
+  local dir="${1:-$PWD}"
+
+  dir="$(cd "$dir" && pwd)"
+  local metadata="$dir/.dev-env.json"
+
+  [[ -f "$metadata" ]] || die "No .dev-env.json found in $dir"
+
+  local name
+  name="$(jq -er '.name' "$metadata")" || die "Invalid project metadata"
+  validate_name "$name"
+
+  local compose_file
+  compose_file="$(jq -r '.compose.file // "compose.yml"' "$metadata")"
+  [[ "$compose_file" == /* ]] || compose_file="$dir/$compose_file"
+  [[ -f "$compose_file" ]] || die "Compose file not found: $compose_file"
+
+  local workspace
+  workspace="$(jq -r '.compose.workspace // empty' "$metadata")"
+  [[ -n "$workspace" ]] || die "compose.workspace is required"
+  read_workspace_image "$metadata" >/dev/null
+
+  jq empty "$metadata" >/dev/null || die "Invalid JSON metadata"
+
+  cp "$metadata" "$(project_config "$name")"
+  printf '%s\n' "$dir" > "$(project_path_file "$name")"
+
+  assert_unique_hostnames
+  assert_workspace_not_in_compose "$dir" "$compose_file" "$workspace"
+  materialize_project "$name"
+
+  local -a args=(
+    docker compose
+    --project-name "$name"
+    --project-directory "$dir"
+    --file "$compose_file"
+  )
+  local override
+  override="$(project_override "$name")"
+  [[ -f "$override" ]] && args+=(--file "$override")
+  "${args[@]}" config --quiet || die "Invalid Docker Compose configuration"
+
+  apply_publication
+  ok "Registered $name ($dir)"
+  print_endpoints "$name"
+}
+
+start_project() {
+  local name="$1"
+  load_project "$name"
+  assert_unique_hostnames
+  assert_workspace_not_in_compose "$PROJECT_DIR" "$COMPOSE_FILE" "$WORKSPACE"
+  materialize_project "$name"
+  load_project "$name"
+  "${COMPOSE[@]}" config --quiet || die "Invalid Docker Compose configuration"
+  apply_publication
+  load_project "$name"
+  "${COMPOSE[@]}" up -d
+  ok "Started $name"
+  print_endpoints "$name"
+}
+
+stop_project() {
+  load_project "$1"
+  "${COMPOSE[@]}" stop
+  ok "Stopped $1"
+}
+
+restart_project() {
+  load_project "$1"
+  "${COMPOSE[@]}" restart
+  ok "Restarted $1"
+}
+
+enter_project() {
+  local name="$1"
+  load_project "$name"
+  "${COMPOSE[@]}" up -d "$WORKSPACE"
+
+  "${COMPOSE[@]}" exec \
+    --interactive \
+    --tty \
+    "$WORKSPACE" \
+    bash -l 2>/dev/null ||
+  "${COMPOSE[@]}" exec \
+    --interactive \
+    --tty \
+    "$WORKSPACE" \
+    sh
+}
+
+exec_project() {
+  local name="$1"
+  shift
+
+  [[ $# -gt 0 ]] || die "Usage: dev-env exec PROJECT COMMAND [ARGS...]"
+
+  load_project "$name"
+  "${COMPOSE[@]}" exec "$WORKSPACE" "$@"
+}
+
+logs_project() {
+  load_project "$1"
+  shift || true
+  "${COMPOSE[@]}" logs -f "$@"
+}
+
+status_project() {
+  load_project "$1"
+  "${COMPOSE[@]}" ps
+}
+
+destroy_project() {
+  local name="$1"
+  load_project "$name"
+
+  echo "This removes containers and project networks."
+  echo "Named volumes and source files are preserved."
+  read -r -p "Continue? [y/N] " answer
+
+  [[ "$answer" =~ ^[Yy]$ ]] || return 0
+
+  "${COMPOSE[@]}" down
+
+  rm -f "$(proxy_config_file "$name")" "$(project_override "$name")"
+  release_tcp_ips "$name"
+  rm -f "$(project_config "$name")" "$(project_path_file "$name")"
+
+  rebuild_hosts_file
+  install_hosts
+  if proxy_is_running; then
+    proxy_reload || true
+  fi
+
+  ok "Destroyed project environment: $name"
+}
+
+list_projects() {
+  local files=("$PROJECTS_DIR"/*.json)
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No registered projects."
+    return
+  fi
+
+  printf '%-22s %s\n' "PROJECT" "DIRECTORY"
+  printf '%-22s %s\n' "-------" "---------"
+
+  local file name path
+  for file in "${files[@]}"; do
+    name="$(jq -r '.name' "$file")"
+    path="$(cat "$(project_path_file "$name")" 2>/dev/null || echo '?')"
+    printf '%-22s %s\n' "$name" "$path"
+  done
+}
+
+proxy_start() {
+  ensure_proxy
+  ok "Shared Nginx proxy is running"
+}
+
+proxy_reload_command() {
+  proxy_reload
+  ok "Nginx reloaded"
+}
+
+usage() {
+  cat <<'EOF'
+dev-env - Docker development environment manager
+
+Usage:
+  dev-env register [PROJECT_DIRECTORY]
+  dev-env list
+  dev-env start PROJECT
+  dev-env stop PROJECT
+  dev-env restart PROJECT
+  dev-env enter PROJECT
+  dev-env exec PROJECT COMMAND [ARGS...]
+  dev-env logs PROJECT [SERVICE...]
+  dev-env status PROJECT
+  dev-env destroy PROJECT
+  dev-env proxy-start
+  dev-env proxy-reload
+  dev-env help
+
+Examples:
+  dev-env register
+  dev-env register ~/projects/project-a
+  dev-env start project-a
+  dev-env enter project-a
+  dev-env exec project-a pnpm install
+EOF
+}
+
+main() {
+  require docker
+  require jq
+
+  local command="${1:-help}"
+  shift || true
+
+  case "$command" in
+    register) register_project "${1:-$PWD}" ;;
+    list) list_projects ;;
+    start) [[ $# -eq 1 ]] || die "Usage: dev-env start PROJECT"; start_project "$1" ;;
+    stop) [[ $# -eq 1 ]] || die "Usage: dev-env stop PROJECT"; stop_project "$1" ;;
+    restart) [[ $# -eq 1 ]] || die "Usage: dev-env restart PROJECT"; restart_project "$1" ;;
+    enter) [[ $# -eq 1 ]] || die "Usage: dev-env enter PROJECT"; enter_project "$1" ;;
+    exec) [[ $# -ge 2 ]] || die "Usage: dev-env exec PROJECT COMMAND"; exec_project "$@" ;;
+    logs) [[ $# -ge 1 ]] || die "Usage: dev-env logs PROJECT [SERVICE...]"; logs_project "$@" ;;
+    status) [[ $# -eq 1 ]] || die "Usage: dev-env status PROJECT"; status_project "$1" ;;
+    destroy) [[ $# -eq 1 ]] || die "Usage: dev-env destroy PROJECT"; destroy_project "$1" ;;
+    proxy-start) proxy_start ;;
+    proxy-reload) proxy_reload_command ;;
+    help|-h|--help) usage ;;
+    *) usage; die "Unknown command: $command" ;;
+  esac
+}
+
+main "$@"
