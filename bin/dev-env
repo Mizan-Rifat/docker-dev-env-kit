@@ -298,9 +298,17 @@ write_override() {
   [[ "$workspace" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
     die "Invalid workspace service name: $workspace"
 
+  wsnippet="$scratch/$workspace"
+  printf '  %s:\n' "$workspace" > "$wsnippet"
+  cat >> "$wsnippet" <<EOF
+    image: "$image"
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    command: sleep infinity
+EOF
+
   while IFS=$'\t' read -r proto svc port hosts; do
-    [[ "$svc" != "$workspace" ]] ||
-      die "expose service uses the workspace name: $workspace"
     local snippet="$scratch/$svc"
     if [[ ! -f "$snippet" ]]; then
       printf '  %s:\n' "$svc" > "$snippet"
@@ -309,12 +317,22 @@ write_override() {
       saw_http=1
       http_svc[$svc]=1
       if ! grep -q 'aliases:' "$snippet"; then
-        cat >> "$snippet" <<EOF
+        if [[ "$svc" == "$workspace" ]]; then
+          cat >> "$snippet" <<EOF
+    networks:
+      default: {}
+      proxy:
+        aliases:
+          - $(service_alias "$name" "$svc")
+EOF
+        else
+          cat >> "$snippet" <<EOF
     networks:
       proxy:
         aliases:
           - $(service_alias "$name" "$svc")
 EOF
+        fi
       fi
     else
       tcp_svc[$svc]=1
@@ -337,16 +355,6 @@ EOF
       printf '    ports: !reset []\n' >> "$scratch/$svc_name"
     done
   fi
-
-  wsnippet="$scratch/$workspace"
-  printf '  %s:\n' "$workspace" > "$wsnippet"
-  cat >> "$wsnippet" <<EOF
-    image: "$image"
-    working_dir: /workspace
-    volumes:
-      - .:/workspace
-    command: sleep infinity
-EOF
 
   {
     echo "services:"

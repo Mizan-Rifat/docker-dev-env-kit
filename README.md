@@ -205,6 +205,16 @@ Do not attach the shared proxy network yourself, and do not define the workspace
 - joins each HTTP service to the `dev-proxy` network and clears that service's host ports
 - replaces each TCP service's host ports with its own loopback address, for example `127.0.0.2:5432:5432`
 
+An `expose` entry can name the workspace service. Use that for apps you start inside the workspace, on the port each one listens on. The workspace stays on the project network and also joins `dev-proxy`. One container can have several hostnames:
+
+```json
+{ "service": "workspace", "port": 3000, "protocol": "http", "primary": true },
+{ "service": "workspace", "port": 5000, "protocol": "http", "hosts": ["admin.project-a.dev"] },
+{ "service": "workspace", "port": 8000, "protocol": "http", "hosts": ["server.project-a.dev"] }
+```
+
+Those apps must listen on `0.0.0.0`. The browser uses port 80: `http://project-a.dev`, `http://admin.project-a.dev`, and `http://server.project-a.dev`.
+
 You do not have to use these services. You can define any services you need.
 
 ## Workspace and application services
