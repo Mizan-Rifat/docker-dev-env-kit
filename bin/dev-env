@@ -290,7 +290,8 @@ write_override() {
   tmp="$(mktemp)"
   each_route "$(project_config "$name")" > "$tmp"
 
-  local workspace image wsnippet
+  local workspace image wsnippet svc_name
+  local -A http_svc=() tcp_svc=()
   workspace="$(jq -r '.compose.workspace // empty' "$(project_config "$name")")"
   image="$(read_workspace_image "$(project_config "$name")")"
   [[ -n "$workspace" ]] || die "Missing compose.workspace"
@@ -306,6 +307,7 @@ write_override() {
     fi
     if [[ "$proto" == "http" ]]; then
       saw_http=1
+      http_svc[$svc]=1
       if ! grep -q 'aliases:' "$snippet"; then
         cat >> "$snippet" <<EOF
     networks:
@@ -315,16 +317,26 @@ write_override() {
 EOF
       fi
     else
+      tcp_svc[$svc]=1
       local ip="$name|$svc|$port"
       ip="$(jq -r --arg k "$ip" '.[$k]' "$TCP_ADDRS")"
       [[ -n "$ip" && "$ip" != "null" ]] || die "No loopback address for $name $svc"
       if ! grep -q 'ports:' "$snippet"; then
-        printf '    ports:\n' >> "$snippet"
+        printf '    ports: !override\n' >> "$snippet"
       fi
       printf '      - "%s:%s:%s"\n' "$ip" "$port" "$port" >> "$snippet"
     fi
   done < "$tmp"
   rm -f "$tmp"
+
+  # Project files may publish ports for use without dev-env. Replace those
+  # publishes here so `dev-env start` does not also bind 0.0.0.0.
+  if [[ ${#http_svc[@]} -gt 0 ]]; then
+    for svc_name in "${!http_svc[@]}"; do
+      [[ -n "${tcp_svc[$svc_name]:-}" ]] && continue
+      printf '    ports: !reset []\n' >> "$scratch/$svc_name"
+    done
+  fi
 
   wsnippet="$scratch/$workspace"
   printf '  %s:\n' "$workspace" > "$wsnippet"

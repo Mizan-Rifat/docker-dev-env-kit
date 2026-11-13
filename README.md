@@ -199,11 +199,11 @@ volumes:
   postgres_data:
 ```
 
-Do not publish host ports yourself, do not attach the shared proxy network yourself, and do not define the workspace service yourself. On `register` and `start`, the CLI writes a Compose override that:
+Do not attach the shared proxy network yourself, and do not define the workspace service yourself. Host `ports:` in the project file are optional. They still apply when you run Compose without dev-env. On `register` and `start`, the CLI writes a Compose override that:
 
 - creates the workspace service from `compose.image`, with the project directory mounted at `/workspace` and `sleep infinity` as its command
-- joins each HTTP service to the `dev-proxy` network
-- publishes each TCP service on its own loopback address, for example `127.0.0.2:5432:5432`
+- joins each HTTP service to the `dev-proxy` network and clears that service's host ports
+- replaces each TCP service's host ports with its own loopback address, for example `127.0.0.2:5432:5432`
 
 You do not have to use these services. You can define any services you need.
 
