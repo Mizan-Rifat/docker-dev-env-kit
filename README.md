@@ -165,10 +165,10 @@ Create `.dev-env.json`:
 
 `domain` defaults to `<name>.dev`. Each `expose` entry publishes one service.
 
-- `protocol` is `http` or `tcp`. It defaults to `http`.
+- `protocol` is `http`, `https`, or `tcp`. It defaults to `http`.
 - `hosts` defaults to `<service>.<domain>`, so the Postgres entry above is `postgres.project-a.dev`.
 - `"primary": true` uses the bare domain, such as `project-a.dev`, when `hosts` is omitted.
-- One project can expose as many HTTP servers as it needs. Each hostname is a separate Nginx server.
+- One project can expose as many HTTP and HTTPS servers as it needs. Each hostname is a separate Nginx server.
 - TCP services keep their normal port. Postgres stays on 5432.
 
 `compose.workspace` is the service name `dev-env enter` opens. `compose.image` is the image for that container. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
@@ -201,8 +201,8 @@ volumes:
 
 Do not attach the shared proxy network yourself, and do not define the workspace service yourself. Host `ports:` in the project file are optional. They still apply when you run Compose without dev-env. On `register` and `start`, the CLI writes a Compose override that:
 
-- creates the workspace service from `compose.image`, with the project directory mounted at `/workspace` and `sleep infinity` as its command
-- joins each HTTP service to the `dev-proxy` network and clears that service's host ports
+- creates the workspace service from `compose.image`, mounts the project directory at `/workspace`, and on a Node image runs `corepack enable` before `sleep infinity`
+- joins each HTTP and HTTPS service to the `dev-proxy` network and clears that service's host ports
 - replaces each TCP service's host ports with its own loopback address, for example `127.0.0.2:5432:5432`
 
 An `expose` entry can name the workspace service. Use that for apps you start inside the workspace, on the port each one listens on. The workspace stays on the project network and also joins `dev-proxy`. One container can have several hostnames:
@@ -214,6 +214,14 @@ An `expose` entry can name the workspace service. Use that for apps you start in
 ```
 
 Those apps must listen on `0.0.0.0`. The browser uses port 80: `http://project-a.dev`, `http://admin.project-a.dev`, and `http://server.project-a.dev`.
+
+`https` uses the same proxy path. Nginx listens on `127.0.0.1:443` and forwards to the container's plain HTTP port. On `register` and `start`, the CLI uses `mkcert` to create one certificate for every HTTPS hostname and installs that local CA so the browser trusts it. `mkcert` must be installed on the host.
+
+```json
+{ "service": "workspace", "port": 4983, "protocol": "https", "hosts": ["drizzle.project-a.dev"] }
+```
+
+The browser opens `https://drizzle.project-a.dev`. The process inside the container keeps listening on port 4983 without TLS.
 
 You do not have to use these services. You can define any services you need.
 
@@ -227,10 +235,13 @@ workspace:
   working_dir: /workspace
   volumes:
     - .:/workspace
-  command: sleep infinity
+  command:
+    - bash
+    - -c
+    - if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity
 ```
 
-`sleep infinity` keeps the container running so you can enter it whenever needed. Change the image in `.dev-env.json`. The next `register` or `start` rewrites the override from that value.
+`register` creates this container the first time. `corepack enable` puts `pnpm` and `yarn` on the PATH. The first `pnpm` run downloads the version in `package.json` `"packageManager"`. `sleep infinity` keeps the container running so you can enter it. Change the image in `.dev-env.json` and run `register` again.
 
 You can use this same container to run your application:
 
@@ -291,15 +302,16 @@ HTTP and TCP are published differently because TCP has no Host header. After DNS
 | `project-a.dev` | HTTP | shared Nginx on `127.0.0.1:80`, then the `web` container |
 | `server.project-a.dev` | HTTP | shared Nginx, then the `server` container |
 | `admin.project-a.dev` | HTTP | shared Nginx, then the `admin` container |
+| `drizzle.project-a.dev` | HTTPS | shared Nginx on `127.0.0.1:443`, then the container's HTTP port |
 | `postgres.project-a.dev` | TCP | `127.0.0.2:5432`, then Postgres in that project |
 
-Several projects can all use port 3000 or 5432. HTTP names share `127.0.0.1` and Nginx chooses the container. Each TCP service gets its own address in `127.0.0.0/8`, which Linux already treats as loopback, so the usual port still works:
+Several projects can all use port 3000 or 5432. HTTP and HTTPS names share `127.0.0.1` and Nginx chooses the container. Each TCP service gets its own address in `127.0.0.0/8`, which Linux already treats as loopback, so the usual port still works:
 
 ```bash
 psql -h postgres.project-a.dev -U project -d project_a
 ```
 
-The CLI writes these names into `/etc/hosts` between `# BEGIN dev-env` and `# END dev-env`. That step uses `sudo`. HTTP stays on port 80.
+The CLI writes these names into `/etc/hosts` between `# BEGIN dev-env` and `# END dev-env`. That step uses `sudo`. HTTP names and HTTPS names point at `127.0.0.1`. HTTP stays on port 80. HTTPS stays on port 443.
 
 ## Daily workflow
 
@@ -343,12 +355,13 @@ Your workspace container continues running.
 
 ### Access the application
 
-HTTP services:
+HTTP and HTTPS services:
 
 ```text
 http://project-a.dev
 http://server.project-a.dev
 http://admin.project-a.dev
+https://drizzle.project-a.dev
 ```
 
 TCP services use the hostname and their normal port. For the example above, Postgres is `postgres.project-a.dev:5432`.
@@ -384,12 +397,13 @@ This provides:
 - Independent service configurations.
 - No requirement for globally installed project runtimes.
 
-The shared proxy network is the intentional exception: only HTTP services join it. TCP services stay on the project network and are published on a loopback address.
+The shared proxy network is the intentional exception: HTTP and HTTPS services join it. TCP services stay on the project network and are published on a loopback address.
 
 ## Important notes
 
 - Docker must be running before using the CLI.
-- Host port 80 on `127.0.0.1` must be free for shared Nginx.
+- Host ports 80 and 443 on `127.0.0.1` must be free for shared Nginx.
+- `https` routes need `mkcert` on the host. The CLI installs its local CA and writes the certificate.
 - Copy `proxy/` to `~/.dev-env/proxy/` again after updating the proxy files.
 - Applications must listen on `0.0.0.0` inside their containers.
 - `register` and `start` ask for sudo when `/etc/hosts` changes.
@@ -404,7 +418,7 @@ The shared proxy network is the intentional exception: only HTTP services join i
 4. Source code and dependencies stay on the host.
 5. Runtime environments stay inside Docker.
 6. The CLI generates the workspace container from `compose.image`. The project Compose file defines the other services.
-7. Shared Nginx is used only for HTTP services. TCP services are published on loopback addresses.
+7. Shared Nginx is used for HTTP and HTTPS services. TCP services are published on loopback addresses.
 8. The CLI manages publication and the workspace container. It does not define application or data services.
 
 ---

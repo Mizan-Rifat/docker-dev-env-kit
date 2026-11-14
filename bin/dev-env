@@ -10,6 +10,11 @@ PROXY_CONF_DIR="$PROXY_DIR/conf.d"
 PROXY_COMPOSE="$PROXY_DIR/compose.yml"
 TCP_ADDRS="$PROXY_DIR/tcp-addresses.json"
 HOSTS_FILE="$PROXY_DIR/hosts"
+CERTS_DIR="$PROXY_DIR/certs"
+CERT_FILE="$CERTS_DIR/dev-env.pem"
+CERT_KEY="$CERTS_DIR/dev-env-key.pem"
+CERT_HOSTS="$CERTS_DIR/hosts.txt"
+CA_STAMP="$CERTS_DIR/ca-installed"
 HOSTS_BEGIN="# BEGIN dev-env"
 HOSTS_END="# END dev-env"
 
@@ -110,7 +115,7 @@ each_route() {
 
   while IFS=$'\t' read -r proto svc port hosts; do
     [[ -n "$proto" ]] || continue
-    [[ "$proto" == "http" || "$proto" == "tcp" ]] ||
+    [[ "$proto" == "http" || "$proto" == "https" || "$proto" == "tcp" ]] ||
       die "Invalid protocol for $svc: $proto"
     [[ "$svc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
       die "Invalid service name: $svc"
@@ -305,7 +310,7 @@ write_override() {
     working_dir: /workspace
     volumes:
       - .:/workspace
-    command: sleep infinity
+    command: ["bash", "-c", "if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity"]
 EOF
 
   while IFS=$'\t' read -r proto svc port hosts; do
@@ -313,7 +318,7 @@ EOF
     if [[ ! -f "$snippet" ]]; then
       printf '  %s:\n' "$svc" > "$snippet"
     fi
-    if [[ "$proto" == "http" ]]; then
+    if [[ "$proto" == "http" || "$proto" == "https" ]]; then
       saw_http=1
       http_svc[$svc]=1
       if ! grep -q 'aliases:' "$snippet"; then
@@ -375,23 +380,20 @@ EOF
   rm -rf "$scratch"
 }
 
-write_nginx() {
-  local name="$1"
-  local dest tmp routes proto svc port hosts alias names
-  dest="$(proxy_config_file "$name")"
-  routes="$(mktemp)"
-  tmp="$(mktemp)"
-  each_route "$(project_config "$name")" > "$routes"
-
-  while IFS=$'\t' read -r proto svc port hosts; do
-    [[ "$proto" == "http" ]] || continue
-    alias="$(service_alias "$name" "$svc")"
-    names="${hosts//,/ }"
-    cat >> "$tmp" <<EOF
+append_proxy_server() {
+  local listen="$1" names="$2" alias="$3" port="$4" dest="$5"
+  local ssl=""
+  if [[ "$listen" == "443 ssl" ]]; then
+    ssl="$(printf '%s\n' \
+      '    ssl_certificate     /etc/nginx/certs/dev-env.pem;' \
+      '    ssl_certificate_key /etc/nginx/certs/dev-env-key.pem;' \
+      '')"
+  fi
+  cat >> "$dest" <<EOF
 server {
-    listen 80;
+    listen $listen;
     server_name $names;
-
+${ssl}
     location / {
         set \$backend http://$alias:$port;
         proxy_pass \$backend;
@@ -407,6 +409,26 @@ server {
     }
 }
 EOF
+}
+
+write_nginx() {
+  local name="$1"
+  local dest tmp routes proto svc port hosts alias names listen
+  dest="$(proxy_config_file "$name")"
+  routes="$(mktemp)"
+  tmp="$(mktemp)"
+  each_route "$(project_config "$name")" > "$routes"
+
+  while IFS=$'\t' read -r proto svc port hosts; do
+    [[ "$proto" == "http" || "$proto" == "https" ]] || continue
+    alias="$(service_alias "$name" "$svc")"
+    names="${hosts//,/ }"
+    if [[ "$proto" == "https" ]]; then
+      listen="443 ssl"
+    else
+      listen="80"
+    fi
+    append_proxy_server "$listen" "$names" "$alias" "$port" "$tmp"
   done < "$routes"
 
   if [[ ! -s "$tmp" ]]; then
@@ -418,13 +440,13 @@ EOF
   rm -f "$routes"
 }
 
-any_http_routes() {
+any_proxy_routes() {
   local file routes proto svc port hosts
   for file in "$PROJECTS_DIR"/*.json; do
     routes="$(mktemp)"
     each_route "$file" > "$routes"
     while IFS=$'\t' read -r proto svc port hosts; do
-      if [[ "$proto" == "http" ]]; then
+      if [[ "$proto" == "http" || "$proto" == "https" ]]; then
         rm -f "$routes"
         return 0
       fi
@@ -432,6 +454,68 @@ any_http_routes() {
     rm -f "$routes"
   done
   return 1
+}
+
+https_hostnames() {
+  local file routes proto svc port hosts
+  local -a found=() host_list=()
+  for file in "$PROJECTS_DIR"/*.json; do
+    [[ -f "$file" ]] || continue
+    routes="$(mktemp)"
+    each_route "$file" > "$routes"
+    while IFS=$'\t' read -r proto svc port hosts; do
+      [[ "$proto" == "https" ]] || continue
+      IFS=',' read -ra host_list <<< "$hosts"
+      found+=("${host_list[@]}")
+    done < "$routes"
+    rm -f "$routes"
+  done
+  [[ ${#found[@]} -gt 0 ]] || return 0
+  printf '%s\n' "${found[@]}" | sort -u
+}
+
+install_local_ca() {
+  local mkcert_bin
+  [[ -f "$CA_STAMP" ]] && return 0
+  mkcert_bin="$(command -v mkcert)"
+  if "$mkcert_bin" -install; then
+    touch "$CA_STAMP"
+    ok "Installed the local CA"
+    return 0
+  fi
+  if sudo "$mkcert_bin" -install; then
+    touch "$CA_STAMP"
+    ok "Installed the local CA"
+    return 0
+  fi
+  warn "Could not install the local CA. Run: mkcert -install"
+}
+
+ensure_certificates() {
+  local listed
+  listed="$(mktemp)"
+  https_hostnames > "$listed"
+  if [[ ! -s "$listed" ]]; then
+    rm -f "$listed"
+    return 0
+  fi
+
+  require mkcert
+  mkdir -p "$CERTS_DIR"
+  install_local_ca
+
+  if [[ -f "$CERT_FILE" && -f "$CERT_KEY" && -f "$CERT_HOSTS" ]] &&
+    cmp -s "$listed" "$CERT_HOSTS"; then
+    rm -f "$listed"
+    return 0
+  fi
+
+  local -a hosts=()
+  mapfile -t hosts < "$listed"
+  mkcert -cert-file "$CERT_FILE" -key-file "$CERT_KEY" "${hosts[@]}" ||
+    die "mkcert failed to create a certificate"
+  mv "$listed" "$CERT_HOSTS"
+  ok "Wrote a local certificate for ${hosts[*]}"
 }
 
 rebuild_hosts_file() {
@@ -446,7 +530,7 @@ rebuild_hosts_file() {
     each_route "$file" > "$routes"
     while IFS=$'\t' read -r proto svc port hosts; do
       IFS=',' read -ra host_list <<< "$hosts"
-      if [[ "$proto" == "http" ]]; then
+      if [[ "$proto" == "http" || "$proto" == "https" ]]; then
         http_hosts+=("${host_list[@]}")
       else
         key="$name|$svc|$port"
@@ -545,7 +629,8 @@ materialize_project() {
 apply_publication() {
   rebuild_hosts_file
   install_hosts
-  if any_http_routes; then
+  ensure_certificates
+  if any_proxy_routes; then
     ensure_proxy
     proxy_reload
   fi
@@ -568,6 +653,8 @@ print_endpoints() {
     for host in "${host_list[@]}"; do
       if [[ "$proto" == "http" ]]; then
         printf '  http://%s\n' "$host"
+      elif [[ "$proto" == "https" ]]; then
+        printf '  https://%s\n' "$host"
       else
         ip="$(jq -r --arg k "$name|$svc|$port" '.[$k] // empty' "$TCP_ADDRS")"
         printf '  %s:%s\n' "$host" "$port"
@@ -619,6 +706,10 @@ register_project() {
   override="$(project_override "$name")"
   [[ -f "$override" ]] && args+=(--file "$override")
   "${args[@]}" config --quiet || die "Invalid Docker Compose configuration"
+
+  # Create the workspace on first register so a Node image runs corepack enable
+  # before the user enters. Later registers recreate it when this command changes.
+  "${args[@]}" up -d "$workspace"
 
   apply_publication
   ok "Registered $name ($dir)"
