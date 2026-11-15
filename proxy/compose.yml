@@ -1,5 +1,5 @@
-# Copy this directory to ~/.dev-env/proxy/
-# The CLI runs: docker compose -f ~/.dev-env/proxy/compose.yml up -d
+# Installed to ~/.dde/proxy/ by ./install
+# The CLI runs: docker compose -f ~/.dde/proxy/compose.yml up -d
 # The service name must stay "nginx"; proxy-reload execs that service.
 
 services:
@@ -19,4 +19,4 @@ services:
 networks:
   proxy:
     external: true
-    name: dev-proxy
+    name: dde-proxy

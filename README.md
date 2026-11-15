@@ -1,8 +1,8 @@
-# dev-env
+# Docker Dev Env
 
 A lightweight Docker development environment manager for Linux.
 
-`dev-env` manages isolated Docker Compose environments for multiple projects, with a shared Nginx reverse proxy and a simple CLI.
+`dde` manages isolated Docker Compose environments for multiple projects, with a shared Nginx reverse proxy and a simple CLI.
 
 Each project controls its own Docker environment. There are no predefined databases, runtimes, or required services.
 
@@ -25,9 +25,9 @@ Each project controls its own Docker environment. There are no predefined databa
 ```text
 Pop!_OS Host
 │
-├── ~/.dev-env/
+├── ~/.dde/
 │   ├── bin/
-│   │   └── dev-env
+│   │   └── dde
 │   ├── projects/
 │   │   └── project-a.json
 │   └── proxy/
@@ -37,21 +37,21 @@ Pop!_OS Host
 │
 └── ~/projects/
     ├── project-a/
-    │   ├── .dev-env.json
+    │   ├── .dde.json
     │   ├── compose.yml
     │   ├── package.json
     │   ├── node_modules/
     │   └── src/
     │
     └── project-b/
-        ├── .dev-env.json
+        ├── .dde.json
         ├── compose.yml
         └── ...
 ```
 
 ### Components
 
-**1. dev-env CLI**
+**1. dde CLI**
 
 Manages project registration, Docker Compose commands, workspace access, and proxy configuration.
 
@@ -70,43 +70,21 @@ A single Nginx container routes local hostnames to the appropriate project's web
 - Linux (Pop!_OS / Ubuntu)
 - Docker Engine
 - Docker Compose plugin
-- `jq`
 
-Install `jq`:
+The install script installs `jq` when it is missing.
 
-```bash
-sudo apt update
-sudo apt install -y jq
-```
+### Install Docker Dev Env
 
-Verify Docker:
+From this repository:
 
 ```bash
-docker --version
-docker compose version
+chmod +x install
+./install
 ```
 
-### Install dev-env
+`chmod +x install` makes the install file executable. The script then copies `dde` and the proxy files to `~/.dde`, marks `dde` executable, and adds `~/.dde/bin` to `PATH` in `~/.bashrc`. Run it again after pulling updates. Project registrations, proxy routes, and certificates are left in place.
 
-Create the global directories:
-
-```bash
-mkdir -p ~/.dev-env/bin
-mkdir -p ~/.dev-env/projects
-mkdir -p ~/.dev-env/proxy/conf.d
-cp bin/dev-env ~/.dev-env/bin/dev-env
-cp proxy/compose.yml proxy/nginx.conf ~/.dev-env/proxy/
-cp proxy/conf.d/00-placeholder.conf ~/.dev-env/proxy/conf.d/
-chmod +x ~/.dev-env/bin/dev-env
-```
-
-Add it to your PATH in `~/.bashrc`:
-
-```bash
-export PATH="$HOME/.dev-env/bin:$PATH"
-```
-
-Reload:
+Open a new terminal, or reload the current one:
 
 ```bash
 source ~/.bashrc
@@ -118,13 +96,13 @@ Each project requires two files:
 
 ```text
 project-a/
-├── .dev-env.json
+├── .dde.json
 └── compose.yml
 ```
 
 ### 1. Project metadata
 
-Create `.dev-env.json`:
+Create `.dde.json`:
 
 ```json
 {
@@ -171,7 +149,7 @@ Create `.dev-env.json`:
 - One project can expose as many HTTP and HTTPS servers as it needs. Each hostname is a separate Nginx server.
 - TCP services keep their normal port. Postgres stays on 5432.
 
-`compose.workspace` is the service name `dev-env enter` opens. `compose.image` is the image for that container. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
+`compose.workspace` is the service name `dde enter` opens. `compose.image` is the image for that container. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
 
 ### 2. Project Compose configuration
 
@@ -199,13 +177,13 @@ volumes:
   postgres_data:
 ```
 
-Do not attach the shared proxy network yourself, and do not define the workspace service yourself. Host `ports:` in the project file are optional. They still apply when you run Compose without dev-env. On `register` and `start`, the CLI writes a Compose override that:
+Do not attach the shared proxy network yourself, and do not define the workspace service yourself. Host `ports:` in the project file are optional. They still apply when you run Compose without dde. On `register` and `start`, the CLI writes a Compose override that:
 
 - creates the workspace service from `compose.image`, mounts the project directory at `/workspace`, and on a Node image runs `corepack enable` before `sleep infinity`
-- joins each HTTP and HTTPS service to the `dev-proxy` network and clears that service's host ports
+- joins each HTTP and HTTPS service to the `dde-proxy` network and clears that service's host ports
 - replaces each TCP service's host ports with its own loopback address, for example `127.0.0.2:5432:5432`
 
-An `expose` entry can name the workspace service. Use that for apps you start inside the workspace, on the port each one listens on. The workspace stays on the project network and also joins `dev-proxy`. One container can have several hostnames:
+An `expose` entry can name the workspace service. Use that for apps you start inside the workspace, on the port each one listens on. The workspace stays on the project network and also joins `dde-proxy`. One container can have several hostnames:
 
 ```json
 { "service": "workspace", "port": 3000, "protocol": "http", "primary": true },
@@ -227,7 +205,7 @@ You do not have to use these services. You can define any services you need.
 
 ## Workspace and application services
 
-The workspace is the interactive development environment. `dev-env` creates that container in the override. For `compose.image` set to `node:24-bookworm`, the generated service is:
+The workspace is the interactive development environment. `dde` creates that container in the override. For `compose.image` set to `node:24-bookworm`, the generated service is:
 
 ```yaml
 workspace:
@@ -241,12 +219,12 @@ workspace:
     - if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity
 ```
 
-`register` creates this container the first time. `corepack enable` puts `pnpm` and `yarn` on the PATH. The first `pnpm` run downloads the version in `package.json` `"packageManager"`. `sleep infinity` keeps the container running so you can enter it. Change the image in `.dev-env.json` and run `register` again.
+`register` creates this container the first time. `corepack enable` puts `pnpm` and `yarn` on the PATH. The first `pnpm` run downloads the version in `package.json` `"packageManager"`. `sleep infinity` keeps the container running so you can enter it. Change the image in `.dde.json` and run `register` again.
 
 You can use this same container to run your application:
 
 ```bash
-dev-env enter project-a
+dde enter project-a
 pnpm install
 pnpm dev -- --host 0.0.0.0
 ```
@@ -311,7 +289,7 @@ Several projects can all use port 3000 or 5432. HTTP and HTTPS names share `127.
 psql -h postgres.project-a.dev -U project -d project_a
 ```
 
-The CLI writes these names into `/etc/hosts` between `# BEGIN dev-env` and `# END dev-env`. That step uses `sudo`. HTTP names and HTTPS names point at `127.0.0.1`. HTTP stays on port 80. HTTPS stays on port 443.
+The CLI writes these names into `/etc/hosts` between `# BEGIN dde` and `# END dde`. That step uses `sudo`. HTTP names and HTTPS names point at `127.0.0.1`. HTTP stays on port 80. HTTPS stays on port 443.
 
 ## Daily workflow
 
@@ -319,19 +297,21 @@ The CLI writes these names into `/etc/hosts` between `# BEGIN dev-env` and `# EN
 
 ```bash
 cd ~/projects/project-a
-dev-env register
+dde register .
 ```
+
+`dde register PATH` registers that directory. `.` is the current directory.
 
 ### Start the environment
 
 ```bash
-dev-env start project-a
+dde start project-a
 ```
 
 ### Enter the workspace
 
 ```bash
-dev-env enter project-a
+dde enter project-a
 ```
 
 Once inside the container:
@@ -353,6 +333,14 @@ exit
 
 Your workspace container continues running.
 
+### Checkout a project
+
+`checkout` opens the workspace. If the project is stopped, it starts the project first.
+
+```bash
+dde checkout project-a
+```
+
 ### Access the application
 
 HTTP and HTTPS services:
@@ -370,20 +358,21 @@ TCP services use the hostname and their normal port. For the example above, Post
 
 | Command | Description |
 |---|---|
-| `dev-env register` | Register the current project |
-| `dev-env register PATH` | Register a project by directory |
-| `dev-env list` | List registered projects |
-| `dev-env start PROJECT` | Start project services |
-| `dev-env stop PROJECT` | Stop project services |
-| `dev-env restart PROJECT` | Restart project services |
-| `dev-env enter PROJECT` | Open an interactive workspace shell |
-| `dev-env exec PROJECT COMMAND` | Execute a one-off command |
-| `dev-env logs PROJECT` | Follow project logs |
-| `dev-env status PROJECT` | Show service status |
-| `dev-env destroy PROJECT` | Remove project containers and networks |
-| `dev-env proxy-start` | Start shared Nginx |
-| `dev-env proxy-reload` | Reload Nginx configuration |
-| `dev-env help` | Display help |
+| `dde register PATH` | Register a project directory. `.` registers the current directory |
+| `dde list` | List registered projects |
+| `dde start PROJECT` | Start project services |
+| `dde stop PROJECT` | Stop project services |
+| `dde restart PROJECT` | Restart project services |
+| `dde checkout PROJECT` | Start the project if it is stopped, then open a workspace shell |
+| `dde enter PROJECT` | Open an interactive workspace shell |
+| `dde exec PROJECT COMMAND` | Execute a one-off command |
+| `dde docker compose -p PROJECT COMMAND` | Run Docker Compose with the project file and the generated override merged |
+| `dde logs PROJECT` | Follow project logs |
+| `dde status PROJECT` | Show service status |
+| `dde destroy PROJECT` | Remove project containers and networks |
+| `dde proxy-start` | Start shared Nginx |
+| `dde proxy-reload` | Reload Nginx configuration |
+| `dde help` | Display help |
 
 ## Project isolation
 
@@ -404,7 +393,7 @@ The shared proxy network is the intentional exception: HTTP and HTTPS services j
 - Docker must be running before using the CLI.
 - Host ports 80 and 443 on `127.0.0.1` must be free for shared Nginx.
 - `https` routes need `mkcert` on the host. The CLI installs its local CA and writes the certificate.
-- Copy `proxy/` to `~/.dev-env/proxy/` again after updating the proxy files.
+- Run `./install` again after updating the kit. It refreshes `dde` and the shared proxy files.
 - Applications must listen on `0.0.0.0` inside their containers.
 - `register` and `start` ask for sudo when `/etc/hosts` changes.
 - Stopping a project does not remove its data or its hostnames.
@@ -423,4 +412,4 @@ The shared proxy network is the intentional exception: HTTP and HTTPS services j
 
 ---
 
-**dev-env: One command to enter any project's isolated development environment.**
+**Docker Dev Env: one command to enter any project's isolated development environment.**

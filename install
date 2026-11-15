@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEST="$HOME/.dde"
+BASHRC="$HOME/.bashrc"
+PATH_LINE='export PATH="$HOME/.dde/bin:$PATH"'
+
+info() { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
+
+die() {
+  printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2
+  exit 1
+}
+
+require_file() {
+  [[ -f "$1" ]] || die "Missing $1. Run this script from the Docker Dev Env repository."
+}
+
+if ! command -v docker >/dev/null 2>&1; then
+  die "Docker is required. Install Docker Engine, then run ./install again."
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  die "The Docker Compose plugin is required. Install it, then run ./install again."
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  command -v apt-get >/dev/null 2>&1 || die "jq is required. Install it, then run ./install again."
+  info "Installing jq"
+  sudo apt-get update
+  sudo apt-get install -y jq
+fi
+
+require_file "$ROOT/bin/dde"
+require_file "$ROOT/proxy/compose.yml"
+require_file "$ROOT/proxy/nginx.conf"
+require_file "$ROOT/proxy/conf.d/00-placeholder.conf"
+
+mkdir -p "$DEST/bin" "$DEST/projects" "$DEST/proxy/conf.d"
+chmod +x "$ROOT/bin/dde"
+cp "$ROOT/bin/dde" "$DEST/bin/dde"
+cp "$ROOT/proxy/compose.yml" "$ROOT/proxy/nginx.conf" "$DEST/proxy/"
+cp "$ROOT/proxy/conf.d/00-placeholder.conf" "$DEST/proxy/conf.d/"
+chmod +x "$DEST/bin/dde"
+
+touch "$BASHRC"
+if grep -qxF "$PATH_LINE" "$BASHRC"; then
+  ok "~/.dde/bin is already on PATH in ~/.bashrc"
+else
+  printf '\n# Docker Dev Env\n%s\n' "$PATH_LINE" >> "$BASHRC"
+  ok "Added ~/.dde/bin to PATH in ~/.bashrc"
+fi
+
+ok "Docker Dev Env is installed in $DEST"
+printf 'Open a new terminal, or run: source ~/.bashrc\n'
+printf 'Then run: dde help\n'

@@ -3,20 +3,20 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-DEV_ENV_HOME="${DEV_ENV_HOME:-$HOME/.dev-env}"
-PROJECTS_DIR="$DEV_ENV_HOME/projects"
-PROXY_DIR="$DEV_ENV_HOME/proxy"
+DDE_HOME="${DDE_HOME:-$HOME/.dde}"
+PROJECTS_DIR="$DDE_HOME/projects"
+PROXY_DIR="$DDE_HOME/proxy"
 PROXY_CONF_DIR="$PROXY_DIR/conf.d"
 PROXY_COMPOSE="$PROXY_DIR/compose.yml"
 TCP_ADDRS="$PROXY_DIR/tcp-addresses.json"
 HOSTS_FILE="$PROXY_DIR/hosts"
 CERTS_DIR="$PROXY_DIR/certs"
-CERT_FILE="$CERTS_DIR/dev-env.pem"
-CERT_KEY="$CERTS_DIR/dev-env-key.pem"
+CERT_FILE="$CERTS_DIR/dde.pem"
+CERT_KEY="$CERTS_DIR/dde-key.pem"
 CERT_HOSTS="$CERTS_DIR/hosts.txt"
 CA_STAMP="$CERTS_DIR/ca-installed"
-HOSTS_BEGIN="# BEGIN dev-env"
-HOSTS_END="# END dev-env"
+HOSTS_BEGIN="# BEGIN dde"
+HOSTS_END="# END dde"
 
 mkdir -p "$PROJECTS_DIR" "$PROXY_CONF_DIR"
 
@@ -168,6 +168,7 @@ load_project() {
   override="$(project_override "$name")"
   if [[ -f "$override" ]]; then
     COMPOSE+=(--file "$override")
+    ensure_proxy_network "$override"
   fi
 }
 
@@ -179,7 +180,7 @@ assert_workspace_not_in_compose() {
   rendered="$(docker compose --project-directory "$project_dir" --file "$compose_file" config --format json)" ||
     die "Invalid Docker Compose configuration"
   if jq -e --arg s "$workspace" '.services | has($s)' >/dev/null <<< "$rendered"; then
-    die "Remove the '$workspace' service from the project Compose file. dev-env creates it from compose.image."
+    die "Remove the '$workspace' service from the project Compose file. dde creates it from compose.image."
   fi
 }
 
@@ -352,8 +353,8 @@ EOF
   done < "$tmp"
   rm -f "$tmp"
 
-  # Project files may publish ports for use without dev-env. Replace those
-  # publishes here so `dev-env start` does not also bind 0.0.0.0.
+  # Project files may publish ports for use without dde. Replace those
+  # publishes here so `dde start` does not also bind 0.0.0.0.
   if [[ ${#http_svc[@]} -gt 0 ]]; then
     for svc_name in "${!http_svc[@]}"; do
       [[ -n "${tcp_svc[$svc_name]:-}" ]] && continue
@@ -373,7 +374,7 @@ EOF
 networks:
   proxy:
     external: true
-    name: dev-proxy
+    name: dde-proxy
 EOF
     fi
   } > "$dest"
@@ -385,8 +386,8 @@ append_proxy_server() {
   local ssl=""
   if [[ "$listen" == "443 ssl" ]]; then
     ssl="$(printf '%s\n' \
-      '    ssl_certificate     /etc/nginx/certs/dev-env.pem;' \
-      '    ssl_certificate_key /etc/nginx/certs/dev-env-key.pem;' \
+      '    ssl_certificate     /etc/nginx/certs/dde.pem;' \
+      '    ssl_certificate_key /etc/nginx/certs/dde-key.pem;' \
       '')"
   fi
   cat >> "$dest" <<EOF
@@ -546,7 +547,7 @@ rebuild_hosts_file() {
 
   {
     echo "$HOSTS_BEGIN"
-    echo "# Managed by dev-env. Do not edit inside this block."
+    echo "# Managed by dde. Do not edit inside this block."
     if [[ ${#http_hosts[@]} -gt 0 ]]; then
       local sorted
       sorted="$(printf '%s\n' "${http_hosts[@]}" | sort -u | tr '\n' ' ' | sed 's/ *$//')"
@@ -610,12 +611,20 @@ proxy_reload() {
   die "Nginx configuration test failed"
 }
 
+ensure_proxy_network() {
+  local override="${1:-}"
+  if [[ -n "$override" ]] && ! grep -q 'name: dde-proxy' "$override"; then
+    return 0
+  fi
+  docker network inspect dde-proxy >/dev/null 2>&1 ||
+    docker network create dde-proxy >/dev/null
+}
+
 ensure_proxy() {
   [[ -f "$PROXY_COMPOSE" ]] ||
-    die "Missing $PROXY_COMPOSE. Copy proxy/compose.yml, nginx.conf, and conf.d/ to ~/.dev-env/proxy/"
+    die "Missing $PROXY_COMPOSE. Copy proxy/compose.yml, nginx.conf, and conf.d/ to ~/.dde/proxy/"
 
-  docker network inspect dev-proxy >/dev/null 2>&1 ||
-    docker network create dev-proxy >/dev/null
+  ensure_proxy_network
   docker compose -f "$PROXY_COMPOSE" up -d
 }
 
@@ -624,6 +633,7 @@ materialize_project() {
   sync_tcp_ips "$name"
   write_override "$name"
   write_nginx "$name"
+  ensure_proxy_network "$(project_override "$name")"
 }
 
 apply_publication() {
@@ -666,12 +676,13 @@ print_endpoints() {
 }
 
 register_project() {
-  local dir="${1:-$PWD}"
+  local dir="$1"
+  [[ -n "$dir" ]] || die "Usage: dde register PATH"
 
-  dir="$(cd "$dir" && pwd)"
-  local metadata="$dir/.dev-env.json"
+  dir="$(cd "$dir" && pwd)" || die "Directory not found: $1"
+  local metadata="$dir/.dde.json"
 
-  [[ -f "$metadata" ]] || die "No .dev-env.json found in $dir"
+  [[ -f "$metadata" ]] || die "No .dde.json found in $dir"
 
   local name
   name="$(jq -er '.name' "$metadata")" || die "Invalid project metadata"
@@ -704,7 +715,10 @@ register_project() {
   )
   local override
   override="$(project_override "$name")"
-  [[ -f "$override" ]] && args+=(--file "$override")
+  if [[ -f "$override" ]]; then
+    args+=(--file "$override")
+    ensure_proxy_network "$override"
+  fi
   "${args[@]}" config --quiet || die "Invalid Docker Compose configuration"
 
   # Create the workspace on first register so a Node image runs corepack enable
@@ -760,14 +774,55 @@ enter_project() {
     sh
 }
 
+project_is_running() {
+  local expected running
+  expected="$("${COMPOSE[@]}" config --services | sort -u)"
+  [[ -n "$expected" ]] || return 1
+  running="$("${COMPOSE[@]}" ps --status running --services | sort -u)"
+  [[ "$expected" == "$running" ]]
+}
+
+checkout_project() {
+  local name="$1"
+  load_project "$name"
+  if project_is_running; then
+    enter_project "$name"
+  else
+    start_project "$name"
+    enter_project "$name"
+  fi
+}
+
 exec_project() {
   local name="$1"
   shift
 
-  [[ $# -gt 0 ]] || die "Usage: dev-env exec PROJECT COMMAND [ARGS...]"
+  [[ $# -gt 0 ]] || die "Usage: dde exec PROJECT COMMAND [ARGS...]"
 
   load_project "$name"
   "${COMPOSE[@]}" exec "$WORKSPACE" "$@"
+}
+
+docker_compose_command() {
+  local name=""
+  if [[ "${1:-}" == -p && -n "${2:-}" ]]; then
+    name="$2"
+    shift 2
+  elif [[ "${1:-}" == -p* && "${1}" != "-p" ]]; then
+    name="${1#-p}"
+    shift
+  fi
+
+  [[ -n "$name" && $# -gt 0 ]] ||
+    die "Usage: dde docker compose -p PROJECT COMMAND [ARGS...]"
+
+  load_project "$name"
+  local override
+  override="$(project_override "$name")"
+  [[ -f "$override" ]] ||
+    die "Missing Compose override for $name. Run: dde register PATH"
+
+  docker compose --file "$COMPOSE_FILE" --file "$override" "$@"
 }
 
 logs_project() {
@@ -837,29 +892,33 @@ proxy_reload_command() {
 
 usage() {
   cat <<'EOF'
-dev-env - Docker development environment manager
+Docker Dev Env
 
 Usage:
-  dev-env register [PROJECT_DIRECTORY]
-  dev-env list
-  dev-env start PROJECT
-  dev-env stop PROJECT
-  dev-env restart PROJECT
-  dev-env enter PROJECT
-  dev-env exec PROJECT COMMAND [ARGS...]
-  dev-env logs PROJECT [SERVICE...]
-  dev-env status PROJECT
-  dev-env destroy PROJECT
-  dev-env proxy-start
-  dev-env proxy-reload
-  dev-env help
+  dde register PATH
+  dde list
+  dde start PROJECT
+  dde stop PROJECT
+  dde restart PROJECT
+  dde checkout PROJECT
+  dde enter PROJECT
+  dde exec PROJECT COMMAND [ARGS...]
+  dde docker compose -p PROJECT COMMAND [ARGS...]
+  dde logs PROJECT [SERVICE...]
+  dde status PROJECT
+  dde destroy PROJECT
+  dde proxy-start
+  dde proxy-reload
+  dde help
+
+PATH is the project directory. Use . to register the current directory.
 
 Examples:
-  dev-env register
-  dev-env register ~/projects/project-a
-  dev-env start project-a
-  dev-env enter project-a
-  dev-env exec project-a pnpm install
+  dde register .
+  dde register ~/projects/project-a
+  dde checkout project-a
+  dde exec project-a pnpm install
+  dde docker compose -p project-a up -d
 EOF
 }
 
@@ -871,16 +930,22 @@ main() {
   shift || true
 
   case "$command" in
-    register) register_project "${1:-$PWD}" ;;
+    register) [[ $# -eq 1 ]] || die "Usage: dde register PATH"; register_project "$1" ;;
     list) list_projects ;;
-    start) [[ $# -eq 1 ]] || die "Usage: dev-env start PROJECT"; start_project "$1" ;;
-    stop) [[ $# -eq 1 ]] || die "Usage: dev-env stop PROJECT"; stop_project "$1" ;;
-    restart) [[ $# -eq 1 ]] || die "Usage: dev-env restart PROJECT"; restart_project "$1" ;;
-    enter) [[ $# -eq 1 ]] || die "Usage: dev-env enter PROJECT"; enter_project "$1" ;;
-    exec) [[ $# -ge 2 ]] || die "Usage: dev-env exec PROJECT COMMAND"; exec_project "$@" ;;
-    logs) [[ $# -ge 1 ]] || die "Usage: dev-env logs PROJECT [SERVICE...]"; logs_project "$@" ;;
-    status) [[ $# -eq 1 ]] || die "Usage: dev-env status PROJECT"; status_project "$1" ;;
-    destroy) [[ $# -eq 1 ]] || die "Usage: dev-env destroy PROJECT"; destroy_project "$1" ;;
+    start) [[ $# -eq 1 ]] || die "Usage: dde start PROJECT"; start_project "$1" ;;
+    stop) [[ $# -eq 1 ]] || die "Usage: dde stop PROJECT"; stop_project "$1" ;;
+    restart) [[ $# -eq 1 ]] || die "Usage: dde restart PROJECT"; restart_project "$1" ;;
+    checkout) [[ $# -eq 1 ]] || die "Usage: dde checkout PROJECT"; checkout_project "$1" ;;
+    enter) [[ $# -eq 1 ]] || die "Usage: dde enter PROJECT"; enter_project "$1" ;;
+    exec) [[ $# -ge 2 ]] || die "Usage: dde exec PROJECT COMMAND"; exec_project "$@" ;;
+    docker)
+      [[ "${1:-}" == "compose" ]] || die "Usage: dde docker compose -p PROJECT COMMAND [ARGS...]"
+      shift
+      docker_compose_command "$@"
+      ;;
+    logs) [[ $# -ge 1 ]] || die "Usage: dde logs PROJECT [SERVICE...]"; logs_project "$@" ;;
+    status) [[ $# -eq 1 ]] || die "Usage: dde status PROJECT"; status_project "$1" ;;
+    destroy) [[ $# -eq 1 ]] || die "Usage: dde destroy PROJECT"; destroy_project "$1" ;;
     proxy-start) proxy_start ;;
     proxy-reload) proxy_reload_command ;;
     help|-h|--help) usage ;;
