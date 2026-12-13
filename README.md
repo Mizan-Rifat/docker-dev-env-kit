@@ -111,14 +111,16 @@ Create `.dde.json`:
   "compose": {
     "file": "compose.yml",
     "workspace": "workspace",
-    "image": "node:24-bookworm"
+    "image": "node:24-bookworm",
+    "command": "if ! command -v corepack >/dev/null 2>&1; then npm install -g corepack; fi"
   },
   "expose": [
     {
       "service": "web",
       "port": 3000,
       "protocol": "http",
-      "hosts": ["project-a.dev"]
+      "hosts": ["project-a.dev"],
+      "hostPort": 3000
     },
     {
       "service": "server",
@@ -146,10 +148,11 @@ Create `.dde.json`:
 - `protocol` is `http`, `https`, or `tcp`. It defaults to `http`.
 - `hosts` defaults to `<service>.<domain>`, so the Postgres entry above is `postgres.project-a.dev`.
 - `"primary": true` uses the bare domain, such as `project-a.dev`, when `hosts` is omitted.
+- `hostPort` is optional. When it is set, Docker publishes that port on every interface and forwards it to the service `port`. `localhost` and the machine's IP both reach it. Ports 80 and 443 stay reserved for the shared proxy.
 - One project can expose as many HTTP and HTTPS servers as it needs. Each hostname is a separate Nginx server.
 - TCP services keep their normal port. Postgres stays on 5432.
 
-`compose.workspace` is the service name `dde enter` opens. `compose.image` is the image for that container. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
+`compose.workspace` is the service name `dde enter` opens. `compose.image` is the image for that container. `compose.command` is an optional shell snippet run in that container before Corepack and `sleep infinity`. Use it when the image does not include a tool you need, such as Corepack on Node 26. The project Compose file does not define this service. On `register` and `start`, the CLI writes it into the override.
 
 ### 2. Project Compose configuration
 
@@ -180,8 +183,9 @@ volumes:
 Do not attach the shared proxy network yourself, and do not define the workspace service yourself. Host `ports:` in the project file are optional. They still apply when you run Compose without dde. On `register` and `start`, the CLI writes a Compose override that:
 
 - creates the workspace service from `compose.image`, mounts the project directory at `/workspace`, and on a Node image runs `corepack enable` before `sleep infinity`
-- joins each HTTP and HTTPS service to the `dde-proxy` network and clears that service's host ports
+- joins each HTTP and HTTPS service to the `dde-proxy` network and clears that service's host ports, except a `hostPort` publish
 - replaces each TCP service's host ports with its own loopback address, for example `127.0.0.2:5432:5432`
+- publishes `<hostPort>:<port>` on every interface when an entry sets `hostPort`
 
 An `expose` entry can name the workspace service. Use that for apps you start inside the workspace, on the port each one listens on. The workspace stays on the project network and also joins `dde-proxy`. One container can have several hostnames:
 
@@ -216,10 +220,10 @@ workspace:
   command:
     - bash
     - -c
-    - if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity
+    - if ! command -v corepack >/dev/null 2>&1; then npm install -g corepack; fi; if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity
 ```
 
-`register` creates this container the first time. `corepack enable` puts `pnpm` and `yarn` on the PATH. The first `pnpm` run downloads the version in `package.json` `"packageManager"`. `sleep infinity` keeps the container running so you can enter it. Change the image in `.dde.json` and run `register` again.
+`register` creates this container the first time. `compose.command` runs first when it is set. `corepack enable` then puts `pnpm` and `yarn` on the PATH. The first `pnpm` run downloads the version in `package.json` `"packageManager"`. `sleep infinity` keeps the container running so you can enter it. Change the image or command in `.dde.json` and run `register` again.
 
 You can use this same container to run your application:
 

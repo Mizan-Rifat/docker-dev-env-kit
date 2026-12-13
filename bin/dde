@@ -41,7 +41,7 @@ def entries:
     else (($e.service // "") + "." + $domain)
     end
   ) as $hosts
-| [$proto, ($e.service // ""), (($e.port // "") | tostring), $hosts]
+| [$proto, ($e.service // ""), (($e.port // "") | tostring), $hosts, (($e.hostPort // "") | tostring)]
 | @tsv
 '
 
@@ -102,18 +102,35 @@ read_workspace_image() {
   printf '%s\n' "$image"
 }
 
+workspace_shell() {
+  local file="$1"
+  local kind setup script
+  kind="$(jq -r 'if .compose.command == null then "null" else (.compose.command | type) end' "$file")"
+  [[ "$kind" == "null" || "$kind" == "string" ]] ||
+    die "compose.command must be a string in $file"
+  setup=""
+  if [[ "$kind" == "string" ]]; then
+    setup="$(jq -r '.compose.command' "$file")"
+  fi
+  script='if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity'
+  if [[ -n "$setup" ]]; then
+    script="${setup}; ${script}"
+  fi
+  jq -nc --arg script "$script" '["bash", "-c", $script]'
+}
+
 service_alias() {
   printf '%s-%s' "$1" "$2" | sed 's/[^A-Za-z0-9_-]/-/g'
 }
 
 each_route() {
   local file="$1"
-  local raw proto svc port hosts host
+  local raw proto svc port hosts host_port host
   raw="$(jq -r "$ROUTE_JQ" "$file")" || die "Invalid project metadata: $file"
 
   [[ -n "$raw" ]] || return 0
 
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     [[ -n "$proto" ]] || continue
     [[ "$proto" == "http" || "$proto" == "https" || "$proto" == "tcp" ]] ||
       die "Invalid protocol for $svc: $proto"
@@ -121,6 +138,13 @@ each_route() {
       die "Invalid service name: $svc"
     [[ "$port" =~ ^[0-9]+$ ]] || die "Invalid port for $svc"
     (( port >= 1 && port <= 65535 )) || die "Invalid port for $svc"
+    if [[ -n "$host_port" ]]; then
+      [[ "$host_port" =~ ^[0-9]+$ ]] || die "Invalid hostPort for $svc"
+      (( host_port >= 1 && host_port <= 65535 )) || die "Invalid hostPort for $svc"
+      if (( host_port == 80 || host_port == 443 )); then
+        die "hostPort $host_port is reserved for the shared proxy"
+      fi
+    fi
     [[ -n "$hosts" ]] || die "Missing hostname for $svc"
 
     local -a host_list=()
@@ -129,7 +153,7 @@ each_route() {
       validate_hostname "$host"
     done
 
-    printf '%s\t%s\t%s\t%s\n' "$proto" "$svc" "$port" "$hosts"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$proto" "$svc" "$port" "$hosts" "$host_port"
   done <<< "$raw"
 }
 
@@ -186,14 +210,15 @@ assert_workspace_not_in_compose() {
 
 assert_unique_hostnames() {
   local -A owner=()
-  local file name tmp proto svc port hosts host
+  local -A host_port_owner=()
+  local file name tmp proto svc port hosts host_port host
   local -a host_list=()
 
   for file in "$PROJECTS_DIR"/*.json; do
     name="$(jq -r '.name' "$file")"
     tmp="$(mktemp)"
     each_route "$file" > "$tmp"
-    while IFS=$'\t' read -r proto svc port hosts; do
+    while IFS=$'\t' read -r proto svc port hosts host_port; do
       IFS=',' read -ra host_list <<< "$hosts"
       for host in "${host_list[@]}"; do
         if [[ -n "${owner[$host]:-}" ]]; then
@@ -205,6 +230,13 @@ assert_unique_hostnames() {
         fi
         owner[$host]="$name"
       done
+      if [[ -n "$host_port" ]]; then
+        if [[ -n "${host_port_owner[$host_port]:-}" ]]; then
+          rm -f "$tmp"
+          die "hostPort $host_port is already used by ${host_port_owner[$host_port]}"
+        fi
+        host_port_owner[$host_port]="$name ($svc)"
+      fi
     done < "$tmp"
     rm -f "$tmp"
   done
@@ -250,13 +282,13 @@ allocate_tcp_ip() {
 sync_tcp_ips() {
   local name="$1"
   local keep='{}'
-  local tmp proto svc port hosts key
+  local tmp proto svc port hosts host_port key
 
   [[ -f "$TCP_ADDRS" ]] || echo '{}' > "$TCP_ADDRS"
   tmp="$(mktemp)"
   each_route "$(project_config "$name")" > "$tmp"
 
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     [[ "$proto" == "tcp" ]] || continue
     key="$name|$svc|$port"
     keep="$(jq --arg k "$key" '.[$k] = true' <<< "$keep")"
@@ -269,7 +301,7 @@ sync_tcp_ips() {
   ' "$TCP_ADDRS" > "$filtered"
   mv "$filtered" "$TCP_ADDRS"
 
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     [[ "$proto" == "tcp" ]] || continue
     allocate_tcp_ip "$name|$svc|$port" >/dev/null
   done < "$tmp"
@@ -289,7 +321,7 @@ release_tcp_ips() {
 
 write_override() {
   local name="$1"
-  local dest scratch tmp proto svc port hosts
+  local dest scratch tmp proto svc port hosts host_port
   local saw_http=0
   dest="$(project_override "$name")"
   scratch="$(mktemp -d)"
@@ -297,13 +329,15 @@ write_override() {
   each_route "$(project_config "$name")" > "$tmp"
 
   local workspace image wsnippet svc_name
-  local -A http_svc=() tcp_svc=()
+  local -A http_svc=() tcp_svc=() host_port_lines=()
   workspace="$(jq -r '.compose.workspace // empty' "$(project_config "$name")")"
   image="$(read_workspace_image "$(project_config "$name")")"
   [[ -n "$workspace" ]] || die "Missing compose.workspace"
   [[ "$workspace" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
     die "Invalid workspace service name: $workspace"
 
+  local command_json
+  command_json="$(workspace_shell "$(project_config "$name")")"
   wsnippet="$scratch/$workspace"
   printf '  %s:\n' "$workspace" > "$wsnippet"
   cat >> "$wsnippet" <<EOF
@@ -311,10 +345,10 @@ write_override() {
     working_dir: /workspace
     volumes:
       - .:/workspace
-    command: ["bash", "-c", "if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; exec sleep infinity"]
 EOF
+  printf '    command: %s\n' "$command_json" >> "$wsnippet"
 
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     local snippet="$scratch/$svc"
     if [[ ! -f "$snippet" ]]; then
       printf '  %s:\n' "$svc" > "$snippet"
@@ -350,15 +384,31 @@ EOF
       fi
       printf '      - "%s:%s:%s"\n' "$ip" "$port" "$port" >> "$snippet"
     fi
+    if [[ -n "$host_port" ]]; then
+      local line
+      printf -v line '      - "%s:%s"\n' "$host_port" "$port"
+      host_port_lines[$svc]="${host_port_lines[$svc]:-}${line}"
+    fi
   done < "$tmp"
   rm -f "$tmp"
 
   # Project files may publish ports for use without dde. Replace those
   # publishes here so `dde start` does not also bind 0.0.0.0.
+  # hostPort is published on all interfaces and forwarded to the service port.
   if [[ ${#http_svc[@]} -gt 0 ]]; then
     for svc_name in "${!http_svc[@]}"; do
       [[ -n "${tcp_svc[$svc_name]:-}" ]] && continue
-      printf '    ports: !reset []\n' >> "$scratch/$svc_name"
+      if [[ -n "${host_port_lines[$svc_name]:-}" ]]; then
+        printf '    ports: !override\n%s' "${host_port_lines[$svc_name]}" >> "$scratch/$svc_name"
+        unset 'host_port_lines[$svc_name]'
+      else
+        printf '    ports: !reset []\n' >> "$scratch/$svc_name"
+      fi
+    done
+  fi
+  if [[ ${#host_port_lines[@]} -gt 0 ]]; then
+    for svc_name in "${!host_port_lines[@]}"; do
+      printf '%s' "${host_port_lines[$svc_name]}" >> "$scratch/$svc_name"
     done
   fi
 
@@ -414,13 +464,13 @@ EOF
 
 write_nginx() {
   local name="$1"
-  local dest tmp routes proto svc port hosts alias names listen
+  local dest tmp routes proto svc port hosts host_port alias names listen
   dest="$(proxy_config_file "$name")"
   routes="$(mktemp)"
   tmp="$(mktemp)"
   each_route "$(project_config "$name")" > "$routes"
 
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     [[ "$proto" == "http" || "$proto" == "https" ]] || continue
     alias="$(service_alias "$name" "$svc")"
     names="${hosts//,/ }"
@@ -442,11 +492,11 @@ write_nginx() {
 }
 
 any_proxy_routes() {
-  local file routes proto svc port hosts
+  local file routes proto svc port hosts host_port
   for file in "$PROJECTS_DIR"/*.json; do
     routes="$(mktemp)"
     each_route "$file" > "$routes"
-    while IFS=$'\t' read -r proto svc port hosts; do
+    while IFS=$'\t' read -r proto svc port hosts host_port; do
       if [[ "$proto" == "http" || "$proto" == "https" ]]; then
         rm -f "$routes"
         return 0
@@ -458,13 +508,13 @@ any_proxy_routes() {
 }
 
 https_hostnames() {
-  local file routes proto svc port hosts
+  local file routes proto svc port hosts host_port
   local -a found=() host_list=()
   for file in "$PROJECTS_DIR"/*.json; do
     [[ -f "$file" ]] || continue
     routes="$(mktemp)"
     each_route "$file" > "$routes"
-    while IFS=$'\t' read -r proto svc port hosts; do
+    while IFS=$'\t' read -r proto svc port hosts host_port; do
       [[ "$proto" == "https" ]] || continue
       IFS=',' read -ra host_list <<< "$hosts"
       found+=("${host_list[@]}")
@@ -522,14 +572,14 @@ ensure_certificates() {
 rebuild_hosts_file() {
   local -a http_hosts=()
   local -A by_ip=()
-  local file name routes proto svc port hosts host ip key
+  local file name routes proto svc port hosts host_port host ip key
   local -a host_list=()
 
   for file in "$PROJECTS_DIR"/*.json; do
     name="$(jq -r '.name' "$file")"
     routes="$(mktemp)"
     each_route "$file" > "$routes"
-    while IFS=$'\t' read -r proto svc port hosts; do
+    while IFS=$'\t' read -r proto svc port hosts host_port; do
       IFS=',' read -ra host_list <<< "$hosts"
       if [[ "$proto" == "http" || "$proto" == "https" ]]; then
         http_hosts+=("${host_list[@]}")
@@ -648,7 +698,7 @@ apply_publication() {
 
 print_endpoints() {
   local name="$1"
-  local routes proto svc port hosts host ip
+  local routes proto svc port hosts host_port host ip
   local -a host_list=()
   routes="$(mktemp)"
   each_route "$(project_config "$name")" > "$routes"
@@ -658,7 +708,7 @@ print_endpoints() {
   }
 
   echo "Endpoints:"
-  while IFS=$'\t' read -r proto svc port hosts; do
+  while IFS=$'\t' read -r proto svc port hosts host_port; do
     IFS=',' read -ra host_list <<< "$hosts"
     for host in "${host_list[@]}"; do
       if [[ "$proto" == "http" ]]; then
@@ -671,6 +721,9 @@ print_endpoints() {
         [[ -n "$ip" ]] && printf '    via %s\n' "$ip"
       fi
     done
+    if [[ -n "$host_port" ]]; then
+      printf '  0.0.0.0:%s -> %s:%s\n' "$host_port" "$svc" "$port"
+    fi
   done < "$routes"
   rm -f "$routes"
 }
