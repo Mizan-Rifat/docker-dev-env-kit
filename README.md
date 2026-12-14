@@ -373,7 +373,7 @@ TCP services use the hostname and their normal port. For the example above, Post
 | `dde docker compose -p PROJECT COMMAND` | Run Docker Compose with the project file and the generated override merged |
 | `dde logs PROJECT` | Follow project logs |
 | `dde status PROJECT` | Show service status |
-| `dde destroy PROJECT` | Remove project containers and networks |
+| `dde destroy [-v] PROJECT` | Remove project containers and networks. `-v` also removes named volumes |
 | `dde proxy-start` | Start shared Nginx |
 | `dde proxy-reload` | Reload Nginx configuration |
 | `dde help` | Display help |
@@ -401,7 +401,7 @@ The shared proxy network is the intentional exception: HTTP and HTTPS services j
 - Applications must listen on `0.0.0.0` inside their containers.
 - `register` and `start` ask for sudo when `/etc/hosts` changes.
 - Stopping a project does not remove its data or its hostnames.
-- Destroying a project removes its containers, networks, hostnames, and proxy configuration. Named volumes and source files are preserved.
+- Destroying a project removes its containers, networks, hostnames, and proxy configuration. Named volumes and source files are preserved. `dde destroy -v PROJECT` also removes named volumes. Source files stay either way.
 
 ## Design principles
 

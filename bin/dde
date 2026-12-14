@@ -890,16 +890,37 @@ status_project() {
 }
 
 destroy_project() {
-  local name="$1"
+  local name="" volumes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      -v|--volumes) volumes=1 ;;
+      -*) die "Unknown option: $arg" ;;
+      *)
+        [[ -z "$name" ]] || die "Usage: dde destroy [-v] PROJECT"
+        name="$arg"
+        ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "Usage: dde destroy [-v] PROJECT"
+
   load_project "$name"
 
-  echo "This removes containers and project networks."
-  echo "Named volumes and source files are preserved."
+  if [[ "$volumes" -eq 1 ]]; then
+    echo "This removes containers, project networks, and named volumes."
+    echo "Source files are preserved. Data in named volumes will be deleted."
+  else
+    echo "This removes containers and project networks."
+    echo "Named volumes and source files are preserved."
+  fi
   read -r -p "Continue? [y/N] " answer
 
   [[ "$answer" =~ ^[Yy]$ ]] || return 0
 
-  "${COMPOSE[@]}" down
+  if [[ "$volumes" -eq 1 ]]; then
+    "${COMPOSE[@]}" down -v
+  else
+    "${COMPOSE[@]}" down
+  fi
 
   rm -f "$(proxy_config_file "$name")" "$(project_override "$name")"
   release_tcp_ips "$name"
@@ -959,7 +980,7 @@ Usage:
   dde docker compose -p PROJECT COMMAND [ARGS...]
   dde logs PROJECT [SERVICE...]
   dde status PROJECT
-  dde destroy PROJECT
+  dde destroy [-v] PROJECT
   dde proxy-start
   dde proxy-reload
   dde help
@@ -998,7 +1019,7 @@ main() {
       ;;
     logs) [[ $# -ge 1 ]] || die "Usage: dde logs PROJECT [SERVICE...]"; logs_project "$@" ;;
     status) [[ $# -eq 1 ]] || die "Usage: dde status PROJECT"; status_project "$1" ;;
-    destroy) [[ $# -eq 1 ]] || die "Usage: dde destroy PROJECT"; destroy_project "$1" ;;
+    destroy) [[ $# -ge 1 && $# -le 2 ]] || die "Usage: dde destroy [-v] PROJECT"; destroy_project "$@" ;;
     proxy-start) proxy_start ;;
     proxy-reload) proxy_reload_command ;;
     help|-h|--help) usage ;;
