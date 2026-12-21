@@ -17,6 +17,7 @@ CERT_HOSTS="$CERTS_DIR/hosts.txt"
 CA_STAMP="$CERTS_DIR/ca-installed"
 HOSTS_BEGIN="# BEGIN dde"
 HOSTS_END="# END dde"
+BASHRC_HEADER="# Docker Dev Env"
 
 mkdir -p "$PROJECTS_DIR" "$PROXY_CONF_DIR"
 
@@ -81,6 +82,11 @@ proxy_config_file() {
 validate_name() {
   [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
     die "Invalid project name: $1"
+}
+
+validate_alias() {
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] ||
+    die "Invalid alias: $1"
 }
 
 validate_hostname() {
@@ -696,6 +702,126 @@ apply_publication() {
   fi
 }
 
+checkout_alias_line() {
+  printf "alias %s='dde checkout %s'" "$1" "$2"
+}
+
+bashrc_file() {
+  printf '%s\n' "$HOME/.bashrc"
+}
+
+add_checkout_alias() {
+  local project="$1"
+  local alias_name="${2:-$1}"
+  local bashrc line tmp
+  validate_alias "$alias_name"
+  bashrc="$(bashrc_file)"
+  line="$(checkout_alias_line "$alias_name" "$project")"
+
+  if [[ ! -e "$bashrc" ]]; then
+    touch "$bashrc" || {
+      warn "Could not create $bashrc. Add this line yourself:"
+      warn "  $line"
+      return 0
+    }
+  fi
+
+  if [[ ! -w "$bashrc" ]]; then
+    warn "Cannot write $bashrc. Add this line yourself:"
+    warn "  $line"
+    return 0
+  fi
+
+  if grep -qxF "$line" "$bashrc"; then
+    ok "Checkout alias already set: $alias_name"
+    return 0
+  fi
+
+  if grep -Eq "^[[:space:]]*alias[[:space:]]+${alias_name}=" "$bashrc"; then
+    warn "Alias $alias_name already exists in $bashrc. Left unchanged."
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  awk -v line="$line" -v header="$BASHRC_HEADER" '
+    { lines[NR] = $0 }
+    END {
+      n = NR
+      header_at = 0
+      for (i = 1; i <= n; i++) {
+        if (lines[i] == header) {
+          header_at = i
+          break
+        }
+      }
+      if (header_at) {
+        insert_at = header_at
+        for (i = header_at + 1; i <= n; i++) {
+          if (lines[i] ~ /^export PATH=/ || lines[i] ~ /^alias / || lines[i] == "") {
+            insert_at = i
+            continue
+          }
+          break
+        }
+        for (i = 1; i <= n; i++) {
+          print lines[i]
+          if (i == insert_at) print line
+        }
+      } else {
+        for (i = 1; i <= n; i++) print lines[i]
+        if (n > 0) print ""
+        print header
+        print line
+      }
+    }
+  ' "$bashrc" > "$tmp"
+  mv "$tmp" "$bashrc"
+  ok "Added alias $alias_name to $bashrc"
+  info "Type $alias_name to run: dde checkout $project"
+  info "Run: source $bashrc"
+}
+
+remove_project_aliases() {
+  local project="$1"
+  local bashrc tmp pattern
+  bashrc="$(bashrc_file)"
+  pattern="^alias [a-zA-Z0-9][a-zA-Z0-9_-]*='dde checkout ${project}'$"
+
+  [[ -f "$bashrc" ]] || return 0
+  grep -Eq "$pattern" "$bashrc" || return 0
+  [[ -w "$bashrc" ]] || {
+    warn "Cannot write $bashrc. Remove checkout aliases for $project yourself."
+    return 0
+  }
+
+  tmp="$(mktemp)"
+  grep -Ev "$pattern" "$bashrc" > "$tmp" || true
+  mv "$tmp" "$bashrc"
+  ok "Removed checkout aliases for $project from $bashrc"
+}
+
+alias_project() {
+  local project="" alias_name="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      -*) die "Unknown option: $arg" ;;
+      *)
+        if [[ -z "$project" ]]; then
+          project="$arg"
+        elif [[ -z "$alias_name" ]]; then
+          alias_name="$arg"
+        else
+          die "Usage: dde alias PROJECT [ALIAS]"
+        fi
+        ;;
+    esac
+  done
+  [[ -n "$project" ]] || die "Usage: dde alias PROJECT [ALIAS]"
+
+  load_project "$project"
+  add_checkout_alias "$project" "${alias_name:-$project}"
+}
+
 print_endpoints() {
   local name="$1"
   local routes proto svc port hosts host_port host ip
@@ -729,10 +855,20 @@ print_endpoints() {
 }
 
 register_project() {
-  local dir="$1"
-  [[ -n "$dir" ]] || die "Usage: dde register PATH"
+  local dir="" alias_flag=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --alias) alias_flag=1 ;;
+      -*) die "Unknown option: $arg" ;;
+      *)
+        [[ -z "$dir" ]] || die "Usage: dde register [--alias] PATH"
+        dir="$arg"
+        ;;
+    esac
+  done
+  [[ -n "$dir" ]] || die "Usage: dde register [--alias] PATH"
 
-  dir="$(cd "$dir" && pwd)" || die "Directory not found: $1"
+  dir="$(cd "$dir" && pwd)" || die "Directory not found: $dir"
   local metadata="$dir/.dde.json"
 
   [[ -f "$metadata" ]] || die "No .dde.json found in $dir"
@@ -781,6 +917,9 @@ register_project() {
   apply_publication
   ok "Registered $name ($dir)"
   print_endpoints "$name"
+  if [[ "$alias_flag" -eq 1 ]]; then
+    add_checkout_alias "$name"
+  fi
 }
 
 start_project() {
@@ -953,6 +1092,7 @@ destroy_project() {
   rm -f "$(proxy_config_file "$name")" "$(project_override "$name")"
   release_tcp_ips "$name"
   rm -f "$(project_config "$name")" "$(project_path_file "$name")"
+  remove_project_aliases "$name"
 
   rebuild_hosts_file
   install_hosts
@@ -997,7 +1137,8 @@ usage() {
 Docker Dev Env
 
 Usage:
-  dde register PATH
+  dde register [--alias] PATH
+  dde alias PROJECT [ALIAS]
   dde list
   dde start PROJECT
   dde stop PROJECT
@@ -1017,6 +1158,9 @@ PATH is the project directory. Use . to register the current directory.
 
 Examples:
   dde register .
+  dde register --alias .
+  dde alias project-a
+  dde alias project-a pa
   dde register ~/projects/project-a
   dde checkout project-a
   dde checkout --fresh project-a
@@ -1033,7 +1177,8 @@ main() {
   shift || true
 
   case "$command" in
-    register) [[ $# -eq 1 ]] || die "Usage: dde register PATH"; register_project "$1" ;;
+    register) [[ $# -ge 1 && $# -le 2 ]] || die "Usage: dde register [--alias] PATH"; register_project "$@" ;;
+    alias) [[ $# -ge 1 && $# -le 2 ]] || die "Usage: dde alias PROJECT [ALIAS]"; alias_project "$@" ;;
     list) list_projects ;;
     start) [[ $# -eq 1 ]] || die "Usage: dde start PROJECT"; start_project "$1" ;;
     stop) [[ $# -eq 1 ]] || die "Usage: dde stop PROJECT"; stop_project "$1" ;;

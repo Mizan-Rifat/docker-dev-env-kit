@@ -306,6 +306,31 @@ dde register .
 
 `dde register PATH` registers that directory. `.` is the current directory.
 
+`--alias` adds a Bash alias named after the project:
+
+```bash
+dde register --alias .
+```
+
+The alias is written into the `# Docker Dev Env` section of `~/.bashrc`. Open a new terminal, or run `source ~/.bashrc`. After that, type the project name in the terminal to check it out:
+
+```bash
+project-a
+```
+
+That runs `dde checkout project-a`.
+
+### Add a checkout alias
+
+`dde alias` adds the same kind of Bash alias after a project is registered. Pass an alias name, or omit it to use the project name:
+
+```bash
+dde alias project-a
+dde alias project-a pa
+```
+
+`dde alias project-a` lets you type `project-a`. `dde alias project-a pa` lets you type `pa`. Both run `dde checkout project-a`. Open a new terminal, or run `source ~/.bashrc`.
+
 ### Start the environment
 
 ```bash
@@ -345,6 +370,12 @@ Your workspace container continues running.
 dde checkout project-a
 ```
 
+If a checkout alias exists, type that alias:
+
+```bash
+project-a
+```
+
 Closing the terminal that was running a dev server can leave that process in the workspace, so the port stays busy. `--fresh` restarts the project services first, which releases those ports, then opens the workspace:
 
 ```bash
@@ -368,7 +399,8 @@ TCP services use the hostname and their normal port. For the example above, Post
 
 | Command | Description |
 |---|---|
-| `dde register PATH` | Register a project directory. `.` registers the current directory |
+| `dde register [--alias] PATH` | Register a project directory. `.` registers the current directory. `--alias` adds a Bash alias so typing the project name runs `dde checkout` |
+| `dde alias PROJECT [ALIAS]` | Add a Bash checkout alias. Omit `ALIAS` to use the project name |
 | `dde list` | List registered projects |
 | `dde start PROJECT` | Start project services |
 | `dde stop PROJECT` | Stop project services |
@@ -407,7 +439,7 @@ The shared proxy network is the intentional exception: HTTP and HTTPS services j
 - Applications must listen on `0.0.0.0` inside their containers.
 - `register` and `start` ask for sudo when `/etc/hosts` changes.
 - Stopping a project does not remove its data or its hostnames.
-- Destroying a project removes its containers, networks, hostnames, and proxy configuration. Named volumes and source files are preserved. `dde destroy -v PROJECT` also removes named volumes. Source files stay either way.
+- Destroying a project removes its containers, networks, hostnames, and proxy configuration. Named volumes and source files are preserved. `dde destroy -v PROJECT` also removes named volumes. Source files stay either way. Destroy also removes checkout aliases for that project.
 
 ## Design principles
 
