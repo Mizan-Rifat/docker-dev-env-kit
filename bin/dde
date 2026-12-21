@@ -836,8 +836,36 @@ project_is_running() {
 }
 
 checkout_project() {
-  local name="$1"
+  local name="" fresh=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --fresh) fresh=1 ;;
+      -*) die "Unknown option: $arg" ;;
+      *)
+        [[ -z "$name" ]] || die "Usage: dde checkout [--fresh] PROJECT"
+        name="$arg"
+        ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "Usage: dde checkout [--fresh] PROJECT"
+
   load_project "$name"
+
+  if [[ "$fresh" -eq 1 ]]; then
+    local running
+    running="$("${COMPOSE[@]}" ps --status running --services)"
+    if [[ -n "$running" ]]; then
+      if ! project_is_running; then
+        start_project "$name"
+      fi
+      restart_project "$name"
+    else
+      start_project "$name"
+    fi
+    enter_project "$name"
+    return
+  fi
+
   if project_is_running; then
     enter_project "$name"
   else
@@ -974,7 +1002,7 @@ Usage:
   dde start PROJECT
   dde stop PROJECT
   dde restart PROJECT
-  dde checkout PROJECT
+  dde checkout [--fresh] PROJECT
   dde enter PROJECT
   dde exec PROJECT COMMAND [ARGS...]
   dde docker compose -p PROJECT COMMAND [ARGS...]
@@ -991,6 +1019,7 @@ Examples:
   dde register .
   dde register ~/projects/project-a
   dde checkout project-a
+  dde checkout --fresh project-a
   dde exec project-a pnpm install
   dde docker compose -p project-a up -d
 EOF
@@ -1009,7 +1038,7 @@ main() {
     start) [[ $# -eq 1 ]] || die "Usage: dde start PROJECT"; start_project "$1" ;;
     stop) [[ $# -eq 1 ]] || die "Usage: dde stop PROJECT"; stop_project "$1" ;;
     restart) [[ $# -eq 1 ]] || die "Usage: dde restart PROJECT"; restart_project "$1" ;;
-    checkout) [[ $# -eq 1 ]] || die "Usage: dde checkout PROJECT"; checkout_project "$1" ;;
+    checkout) [[ $# -ge 1 && $# -le 2 ]] || die "Usage: dde checkout [--fresh] PROJECT"; checkout_project "$@" ;;
     enter) [[ $# -eq 1 ]] || die "Usage: dde enter PROJECT"; enter_project "$1" ;;
     exec) [[ $# -ge 2 ]] || die "Usage: dde exec PROJECT COMMAND"; exec_project "$@" ;;
     docker)

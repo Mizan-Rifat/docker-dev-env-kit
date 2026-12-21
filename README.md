@@ -345,6 +345,12 @@ Your workspace container continues running.
 dde checkout project-a
 ```
 
+Closing the terminal that was running a dev server can leave that process in the workspace, so the port stays busy. `--fresh` restarts the project services first, which releases those ports, then opens the workspace:
+
+```bash
+dde checkout --fresh project-a
+```
+
 ### Access the application
 
 HTTP and HTTPS services:
@@ -367,7 +373,7 @@ TCP services use the hostname and their normal port. For the example above, Post
 | `dde start PROJECT` | Start project services |
 | `dde stop PROJECT` | Stop project services |
 | `dde restart PROJECT` | Restart project services |
-| `dde checkout PROJECT` | Start the project if it is stopped, then open a workspace shell |
+| `dde checkout [--fresh] PROJECT` | Start the project if it is stopped, then open a workspace shell. `--fresh` restarts services first so leftover listeners release their ports |
 | `dde enter PROJECT` | Open an interactive workspace shell |
 | `dde exec PROJECT COMMAND` | Execute a one-off command |
 | `dde docker compose -p PROJECT COMMAND` | Run Docker Compose with the project file and the generated override merged |
