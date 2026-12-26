@@ -781,6 +781,16 @@ add_checkout_alias() {
   info "Run: source $bashrc"
 }
 
+project_aliases() {
+  local project="$1"
+  local bashrc pattern
+  bashrc="$(bashrc_file)"
+  pattern="^alias ([a-zA-Z0-9][a-zA-Z0-9_-]*)='dde checkout ${project}'$"
+
+  [[ -f "$bashrc" ]] || return 0
+  sed -nE "s/${pattern}/\\1/p" "$bashrc"
+}
+
 remove_project_aliases() {
   local project="$1"
   local bashrc tmp pattern
@@ -1111,14 +1121,35 @@ list_projects() {
     return
   fi
 
-  printf '%-22s %s\n' "PROJECT" "DIRECTORY"
-  printf '%-22s %s\n' "-------" "---------"
+  local file name path aliases
+  local -a names=() paths=() alias_cols=()
+  local show_alias=0
+  local i
 
-  local file name path
   for file in "${files[@]}"; do
     name="$(jq -r '.name' "$file")"
     path="$(cat "$(project_path_file "$name")" 2>/dev/null || echo '?')"
-    printf '%-22s %s\n' "$name" "$path"
+    aliases="$(project_aliases "$name" | paste -sd, -)"
+    names+=("$name")
+    paths+=("$path")
+    alias_cols+=("$aliases")
+    [[ -n "$aliases" ]] && show_alias=1
+  done
+
+  if [[ "$show_alias" -eq 1 ]]; then
+    printf '%-22s %-16s %s\n' "PROJECT" "ALIAS" "DIRECTORY"
+    printf '%-22s %-16s %s\n' "-------" "-----" "---------"
+    for i in "${!names[@]}"; do
+      printf '%-22s %-16s %s\n' "${names[$i]}" "${alias_cols[$i]:--}" "${paths[$i]}"
+    done
+    return
+  fi
+
+  printf '%-22s %s\n' "PROJECT" "DIRECTORY"
+  printf '%-22s %s\n' "-------" "---------"
+
+  for i in "${!names[@]}"; do
+    printf '%-22s %s\n' "${names[$i]}" "${paths[$i]}"
   done
 }
 

@@ -382,7 +382,7 @@ TCP services use the hostname and their normal port. For the example above, the 
 |---|---|
 | `dde register [--alias] PATH` | Register a project directory. `.` registers the current directory. `--alias` adds a Bash alias so typing the project name runs `dde checkout` |
 | `dde alias PROJECT [ALIAS]` | Add a Bash checkout alias. Omit `ALIAS` to use the project name |
-| `dde list` | List registered projects |
+| `dde list` | List registered projects. Shows an alias column when a checkout alias exists |
 | `dde start PROJECT` | Start project services |
 | `dde stop PROJECT` | Stop project services |
 | `dde restart PROJECT` | Restart project services |
