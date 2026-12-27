@@ -176,7 +176,7 @@ load_project() {
   PROJECT_DIR="$(cat "$PATH_FILE")"
   [[ -d "$PROJECT_DIR" ]] || die "Project directory does not exist: $PROJECT_DIR"
 
-  COMPOSE_FILE="$(jq -r '.compose.file // "compose.yml"' "$CONFIG")"
+  COMPOSE_FILE="$(jq -r '.compose.file // "docker-compose.yml"' "$CONFIG")"
   WORKSPACE="$(jq -r '.compose.workspace // empty' "$CONFIG")"
   WORKSPACE_IMAGE="$(read_workspace_image "$CONFIG")"
 
@@ -888,7 +888,7 @@ register_project() {
   validate_name "$name"
 
   local compose_file
-  compose_file="$(jq -r '.compose.file // "compose.yml"' "$metadata")"
+  compose_file="$(jq -r '.compose.file // "docker-compose.yml"' "$metadata")"
   [[ "$compose_file" == /* ]] || compose_file="$dir/$compose_file"
   [[ -f "$compose_file" ]] || die "Compose file not found: $compose_file"
 
