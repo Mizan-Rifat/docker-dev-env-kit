@@ -710,38 +710,29 @@ bashrc_file() {
   printf '%s\n' "$HOME/.bashrc"
 }
 
-add_checkout_alias() {
-  local project="$1"
-  local alias_name="${2:-$1}"
-  local bashrc line tmp
-  validate_alias "$alias_name"
-  bashrc="$(bashrc_file)"
-  line="$(checkout_alias_line "$alias_name" "$project")"
+ensure_bashrc_writable() {
+  local bashrc="$1"
+  local line="$2"
 
   if [[ ! -e "$bashrc" ]]; then
     touch "$bashrc" || {
       warn "Could not create $bashrc. Add this line yourself:"
       warn "  $line"
-      return 0
+      return 1
     }
   fi
 
   if [[ ! -w "$bashrc" ]]; then
     warn "Cannot write $bashrc. Add this line yourself:"
     warn "  $line"
-    return 0
+    return 1
   fi
+}
 
-  if grep -qxF "$line" "$bashrc"; then
-    ok "Checkout alias already set: $alias_name"
-    return 0
-  fi
-
-  if grep -Eq "^[[:space:]]*alias[[:space:]]+${alias_name}=" "$bashrc"; then
-    warn "Alias $alias_name already exists in $bashrc. Left unchanged."
-    return 0
-  fi
-
+insert_checkout_alias_line() {
+  local bashrc="$1"
+  local line="$2"
+  local tmp
   tmp="$(mktemp)"
   awk -v line="$line" -v header="$BASHRC_HEADER" '
     { lines[NR] = $0 }
@@ -776,6 +767,35 @@ add_checkout_alias() {
     }
   ' "$bashrc" > "$tmp"
   mv "$tmp" "$bashrc"
+}
+
+alias_name_taken() {
+  local alias_name="$1"
+  local bashrc="$2"
+  grep -Eq "^[[:space:]]*alias[[:space:]]+${alias_name}=" "$bashrc"
+}
+
+add_checkout_alias() {
+  local project="$1"
+  local alias_name="${2:-$1}"
+  local bashrc line
+  validate_alias "$alias_name"
+  bashrc="$(bashrc_file)"
+  line="$(checkout_alias_line "$alias_name" "$project")"
+
+  ensure_bashrc_writable "$bashrc" "$line" || return 0
+
+  if grep -qxF "$line" "$bashrc"; then
+    ok "Checkout alias already set: $alias_name"
+    return 0
+  fi
+
+  if alias_name_taken "$alias_name" "$bashrc"; then
+    warn "Alias $alias_name already exists in $bashrc. Left unchanged."
+    return 0
+  fi
+
+  insert_checkout_alias_line "$bashrc" "$line"
   ok "Added alias $alias_name to $bashrc"
   info "Type $alias_name to run: dde checkout $project"
   info "Run: source $bashrc"
@@ -793,6 +813,7 @@ project_aliases() {
 
 remove_project_aliases() {
   local project="$1"
+  local quiet="${2:-}"
   local bashrc tmp pattern
   bashrc="$(bashrc_file)"
   pattern="^alias [a-zA-Z0-9][a-zA-Z0-9_-]*='dde checkout ${project}'$"
@@ -807,7 +828,53 @@ remove_project_aliases() {
   tmp="$(mktemp)"
   grep -Ev "$pattern" "$bashrc" > "$tmp" || true
   mv "$tmp" "$bashrc"
-  ok "Removed checkout aliases for $project from $bashrc"
+  [[ -n "$quiet" ]] || ok "Removed checkout aliases for $project from $bashrc"
+}
+
+replace_checkout_alias() {
+  local project="$1"
+  local alias_name="${2:-$1}"
+  local bashrc line previous
+  local -a existing=()
+  validate_alias "$alias_name"
+  bashrc="$(bashrc_file)"
+  line="$(checkout_alias_line "$alias_name" "$project")"
+
+  ensure_bashrc_writable "$bashrc" "$line" || return 0
+
+  mapfile -t existing < <(project_aliases "$project")
+  previous="$(IFS=,; printf '%s' "${existing[*]}")"
+
+  if grep -qxF "$line" "$bashrc"; then
+    if [[ ${#existing[@]} -gt 1 ]]; then
+      remove_project_aliases "$project" quiet
+      insert_checkout_alias_line "$bashrc" "$line"
+      ok "Checkout alias set: $alias_name"
+      info "Removed previous checkout aliases for $project"
+      info "Run: source $bashrc"
+    else
+      ok "Checkout alias already set: $alias_name"
+    fi
+    return 0
+  fi
+
+  if alias_name_taken "$alias_name" "$bashrc"; then
+    warn "Alias $alias_name already exists in $bashrc. Left unchanged."
+    return 0
+  fi
+
+  if [[ ${#existing[@]} -gt 0 ]]; then
+    remove_project_aliases "$project" quiet
+  fi
+
+  insert_checkout_alias_line "$bashrc" "$line"
+  if [[ -n "$previous" ]]; then
+    ok "Replaced alias $previous with $alias_name"
+  else
+    ok "Added alias $alias_name to $bashrc"
+  fi
+  info "Type $alias_name to run: dde checkout $project"
+  info "Run: source $bashrc"
 }
 
 alias_project() {
@@ -829,7 +896,7 @@ alias_project() {
   [[ -n "$project" ]] || die "Usage: dde alias PROJECT [ALIAS]"
 
   load_project "$project"
-  add_checkout_alias "$project" "${alias_name:-$project}"
+  replace_checkout_alias "$project" "${alias_name:-$project}"
 }
 
 print_endpoints() {

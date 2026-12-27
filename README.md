@@ -312,14 +312,14 @@ That runs `dde checkout my-app`.
 
 ### Add a checkout alias
 
-`dde alias` adds the same kind of Bash alias after a project is registered. Pass an alias name, or omit it to use the project name:
+`dde alias` sets the Bash checkout alias after a project is registered. Pass an alias name, or omit it to use the project name. A new alias replaces the previous checkout alias for that project:
 
 ```bash
 dde alias my-app
 dde alias my-app ma
 ```
 
-`dde alias my-app` lets you type `my-app`. `dde alias my-app ma` lets you type `ma`. Both run `dde checkout my-app`. Open a new terminal, or run `source ~/.bashrc`.
+`dde alias my-app` lets you type `my-app`. `dde alias my-app ma` then replaces that with `ma`. Both run `dde checkout my-app`. Open a new terminal, or run `source ~/.bashrc`.
 
 ### Start the environment
 
@@ -381,7 +381,7 @@ TCP services use the hostname and their normal port. For the example above, the 
 | Command | Description |
 |---|---|
 | `dde register [--alias] PATH` | Register a project directory. `.` registers the current directory. `--alias` adds a Bash alias so typing the project name runs `dde checkout` |
-| `dde alias PROJECT [ALIAS]` | Add a Bash checkout alias. Omit `ALIAS` to use the project name |
+| `dde alias PROJECT [ALIAS]` | Set a Bash checkout alias, replacing any previous alias for that project. Omit `ALIAS` to use the project name |
 | `dde list` | List registered projects. Shows an alias column when a checkout alias exists |
 | `dde start PROJECT` | Start project services |
 | `dde stop PROJECT` | Stop project services |
