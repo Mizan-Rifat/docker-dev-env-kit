@@ -22,7 +22,7 @@ BASHRC_HEADER="# Docker Dev Env"
 mkdir -p "$PROJECTS_DIR" "$PROXY_CONF_DIR"
 
 ROUTE_JQ='
-def domain: .domain // ((.name) + ".dev");
+def domain: .domain // ((.name) + ".test");
 def entries:
   if ((.expose // null) | type) == "array" then .expose
   elif (.proxy.enabled == true) then [{

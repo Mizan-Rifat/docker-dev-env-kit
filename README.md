@@ -15,9 +15,9 @@ Each project controls its own Docker environment. There are no predefined databa
 - Dependencies such as `node_modules` or `vendor` stay on the host.
 - Interactive terminal access inside a project's workspace container.
 - Optional shared Nginx reverse proxy.
-- Several HTTP hostnames per project, such as `my-app.dev` and `api.my-app.dev`.
-- TCP services on their own hostname, such as `db.my-app.dev`.
-- Project-specific `.dev` hostnames.
+- Several HTTP hostnames per project, such as `my-app.test` and `api.my-app.test`.
+- TCP services on their own hostname, such as `db.my-app.test`.
+- Project-specific `.test` hostnames.
 - No need to install project runtimes directly on the host.
 
 ## Architecture
@@ -105,7 +105,7 @@ Create `.dde.json`:
 ```json
 {
   "name": "my-app",
-  "domain": "my-app.dev",
+  "domain": "my-app.test",
   "compose": {
     "file": "docker-compose.yml",
     "workspace": "workspace",
@@ -124,11 +124,11 @@ Create `.dde.json`:
 
 Replace `debian:bookworm` with the image your project needs. The image must include `bash`. Debian-based images work. Alpine images fail because the workspace command is `bash -c`.
 
-`domain` defaults to `<name>.dev`. Each `expose` entry publishes one service.
+`domain` defaults to `<name>.test`. Each `expose` entry publishes one service.
 
 - `protocol` is `http`, `https`, or `tcp`. It defaults to `http`.
-- `hosts` defaults to `<service>.<domain>`, so a service named `db` is `db.my-app.dev`.
-- `"primary": true` uses the bare domain, such as `my-app.dev`, when `hosts` is omitted.
+- `hosts` defaults to `<service>.<domain>`, so a service named `db` is `db.my-app.test`.
+- `"primary": true` uses the bare domain, such as `my-app.test`, when `hosts` is omitted.
 - `hostPort` is optional. When it is set, Docker publishes that port on every interface and forwards it to the service `port`. `localhost` and the machine's IP both reach it. Ports 80 and 443 stay reserved for the shared proxy.
 - One project can expose as many HTTP and HTTPS servers as it needs. Each hostname is a separate Nginx server.
 - TCP services keep their normal port. A database on 5432 stays on 5432.
@@ -173,19 +173,19 @@ An `expose` entry can name the workspace service. Use that for apps you start in
 
 ```json
 { "service": "workspace", "port": 3000, "protocol": "http", "primary": true },
-{ "service": "workspace", "port": 5000, "protocol": "http", "hosts": ["admin.my-app.dev"] },
-{ "service": "workspace", "port": 8000, "protocol": "http", "hosts": ["api.my-app.dev"] }
+{ "service": "workspace", "port": 5000, "protocol": "http", "hosts": ["admin.my-app.test"] },
+{ "service": "workspace", "port": 8000, "protocol": "http", "hosts": ["api.my-app.test"] }
 ```
 
-Those apps must listen on `0.0.0.0`. The browser uses port 80: `http://my-app.dev`, `http://admin.my-app.dev`, and `http://api.my-app.dev`.
+Those apps must listen on `0.0.0.0`. The browser uses port 80: `http://my-app.test`, `http://admin.my-app.test`, and `http://api.my-app.test`.
 
 `https` uses the same proxy path. Nginx listens on `127.0.0.1:443` and forwards to the container's plain HTTP port. On `register` and `start`, the CLI uses `mkcert` to create one certificate for every HTTPS hostname and installs that local CA so the browser trusts it. `mkcert` must be installed on the host.
 
 ```json
-{ "service": "workspace", "port": 4983, "protocol": "https", "hosts": ["studio.my-app.dev"] }
+{ "service": "workspace", "port": 4983, "protocol": "https", "hosts": ["studio.my-app.test"] }
 ```
 
-The browser opens `https://studio.my-app.dev`. The process inside the container keeps listening on port 4983 without TLS.
+The browser opens `https://studio.my-app.test`. The process inside the container keeps listening on port 4983 without TLS.
 
 You can define any services you need.
 
@@ -228,7 +228,7 @@ Any image with `bash` works. Set `compose.image` to the runtime the project need
 
 **Python and other runtimes.** Use a Debian-based image for that runtime. Bind the application to `0.0.0.0` on the port listed in `expose`.
 
-From inside the workspace, reach other Compose services by service name, such as `db`. The `.dev` hostname is for the host.
+From inside the workspace, reach other Compose services by service name, such as `db`. The `.test` hostname is for the host.
 
 ## Host files and dependencies
 
@@ -271,16 +271,16 @@ HTTP and TCP are published differently because TCP has no Host header. After DNS
 
 | Hostname | Kind | Where it lands |
 |---|---|---|
-| `my-app.dev` | HTTP | shared Nginx on `127.0.0.1:80`, then the exposed container |
-| `api.my-app.dev` | HTTP | shared Nginx, then the `api` container |
-| `admin.my-app.dev` | HTTP | shared Nginx, then the `admin` container |
-| `studio.my-app.dev` | HTTPS | shared Nginx on `127.0.0.1:443`, then the container's HTTP port |
-| `db.my-app.dev` | TCP | `127.0.0.2:5432`, then the database in that project |
+| `my-app.test` | HTTP | shared Nginx on `127.0.0.1:80`, then the exposed container |
+| `api.my-app.test` | HTTP | shared Nginx, then the `api` container |
+| `admin.my-app.test` | HTTP | shared Nginx, then the `admin` container |
+| `studio.my-app.test` | HTTPS | shared Nginx on `127.0.0.1:443`, then the container's HTTP port |
+| `db.my-app.test` | TCP | `127.0.0.2:5432`, then the database in that project |
 
 Several projects can all use the same container port. HTTP and HTTPS names share `127.0.0.1` and Nginx chooses the container. Each TCP service gets its own address in `127.0.0.0/8`, which Linux already treats as loopback, so the usual port still works:
 
 ```bash
-psql -h db.my-app.dev -U app -d app
+psql -h db.my-app.test -U app -d app
 ```
 
 The CLI writes these names into `/etc/hosts` between `# BEGIN dde` and `# END dde`. That step uses `sudo`. HTTP names and HTTPS names point at `127.0.0.1`. HTTP stays on port 80. HTTPS stays on port 443.
@@ -368,13 +368,13 @@ dde checkout --fresh my-app
 HTTP and HTTPS services:
 
 ```text
-http://my-app.dev
-http://api.my-app.dev
-http://admin.my-app.dev
-https://studio.my-app.dev
+http://my-app.test
+http://api.my-app.test
+http://admin.my-app.test
+https://studio.my-app.test
 ```
 
-TCP services use the hostname and their normal port. For the example above, the database is `db.my-app.dev:5432`.
+TCP services use the hostname and their normal port. For the example above, the database is `db.my-app.test:5432`.
 
 ## CLI commands
 
